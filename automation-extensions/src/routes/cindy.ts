@@ -35,11 +35,23 @@ setTimeout(async () => {
   }
 }, 3000);
 
-const MY_PROFILE_URN = "urn:li:fsd_profile:ACoAAGUt7KsBAHMQRodG7z6z8EjY3JaOMFu5TmM";
-const LINKEDIN_API_URL =
-  "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql" +
-  "?queryId=messengerConversations.0d5e6781bbee71c3e51c8843c6519f48" +
-  "&variables=(mailboxUrn:urn%3Ali%3Afsd_profile%3AACoAAGUt7KsBAHMQRodG7z6z8EjY3JaOMFu5TmM)";
+const LINKEDIN_VIEWER_URL = "https://www.linkedin.com/voyager/api/me";
+const LINKEDIN_INBOX_API_BASE = "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql";
+const LINKEDIN_INBOX_QUERY_ID = "messengerConversations.0d5e6781bbee71c3e51c8843c6519f48";
+
+type CindyFetchFailure = "network" | "authentication" | "unexpected_response";
+type CindyFetchResult =
+  | { response: Response; failure?: never; networkCode?: never }
+  | { response: null; failure: CindyFetchFailure; networkCode?: string };
+
+type ViewerLookupFailure = CindyFetchFailure | "upstream_http" | "invalid_response";
+type ViewerLookupResult =
+  | { profileUrn: string; failure?: never; networkCode?: never; httpStatus?: never }
+  | { profileUrn: null; failure: ViewerLookupFailure; networkCode?: string; httpStatus?: number };
+
+function buildInboxUrl(profileUrn: string): string {
+  return `${LINKEDIN_INBOX_API_BASE}?queryId=${LINKEDIN_INBOX_QUERY_ID}&variables=(mailboxUrn:${encodeURIComponent(profileUrn)})`;
+}
 
 // ── Human-like LinkedIn header helpers ───────────────────────────────────────
 
@@ -73,13 +85,13 @@ function buildLiTrack(): string {
   });
 }
 
-function buildLinkedInHeaders(cookieString: string, csrfToken: string) {
+function buildLinkedInHeaders(cookieString: string, csrfToken: string, accept = "application/graphql") {
   const ua = pickRandom(CHROME_UAS);
   const chromeVer = ua.match(/Chrome\/([\d.]+)/)?.[1]?.split(".")[0] ?? "124";
   return {
     Cookie: cookieString,
     "csrf-token": csrfToken,
-    Accept: "application/graphql",
+    Accept: accept,
     "x-restli-protocol-version": "2.0.0",
     "x-li-lang": "en_US",
     "x-li-track": buildLiTrack(),
@@ -129,7 +141,20 @@ function isCindyAuthUrl(url: string): boolean {
   return CINDY_AUTH_PATHS.some(p => url.includes(p));
 }
 
-async function safeFetch(url: string, options: RequestInit = {}): Promise<Response | null> {
+function getSafeNetworkCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const err = error as { code?: unknown; cause?: { code?: unknown } };
+  const code = err.cause?.code ?? err.code;
+  return typeof code === "string" && /^[A-Z0-9_-]{1,64}$/i.test(code) ? code : undefined;
+}
+
+function networkFailure(error: unknown): CindyFetchResult {
+  const networkCode = getSafeNetworkCode(error);
+  console.warn("[cindy][inbox] LinkedIn transport failure", { code: networkCode ?? "unknown" });
+  return { response: null, failure: "network", networkCode };
+}
+
+async function safeFetch(url: string, options: RequestInit = {}): Promise<CindyFetchResult> {
   try {
     const res = await fetch(url, { ...options, redirect: "manual" });
     if (res.status >= 300 && res.status < 400) {
@@ -137,18 +162,113 @@ async function safeFetch(url: string, options: RequestInit = {}): Promise<Respon
       try {
         const retry = await fetch(url, { ...options, redirect: "follow", signal: AbortSignal.timeout(15000) });
         const finalUrl = retry.url || "";
-        if (isCindyAuthUrl(finalUrl) || retry.status === 401 || retry.status === 403) return null;
+        if (isCindyAuthUrl(finalUrl) || retry.status === 401 || retry.status === 403) {
+          return { response: null, failure: "authentication" };
+        }
         const ct = retry.headers.get("content-type") || "";
-        if (retry.ok && !ct.includes("json") && !ct.includes("graphql")) return null;
-        return retry;
-      } catch { return null; }
+        if (retry.ok && !ct.includes("json") && !ct.includes("graphql")) {
+          return { response: null, failure: "unexpected_response" };
+        }
+        return { response: retry };
+      } catch (error) { return networkFailure(error); }
     }
-    if (res.status === 401 || res.status === 403) return null;
-    return res;
-  } catch (err) {
-    console.error("[safeFetch-cindy]", err);
-    return null;
+    if (res.status === 401 || res.status === 403) {
+      return { response: null, failure: "authentication" };
+    }
+    return { response: res };
+  } catch (error) {
+    return networkFailure(error);
   }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function normalizeProfileUrn(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (value.startsWith("urn:li:fsd_profile:")) return value;
+  if (value.startsWith("urn:li:fs_miniProfile:")) {
+    return `urn:li:fsd_profile:${value.slice("urn:li:fs_miniProfile:".length)}`;
+  }
+  if (value.startsWith("urn:li:fs_profile:")) {
+    return `urn:li:fsd_profile:${value.slice("urn:li:fs_profile:".length)}`;
+  }
+  return null;
+}
+
+function profileUrnFromViewerPayload(payload: unknown): string | null {
+  const root = asRecord(payload);
+  const firstData = asRecord(root?.data);
+  const secondData = asRecord(firstData?.data);
+  const candidates = [root, firstData, secondData].filter((candidate): candidate is Record<string, unknown> => !!candidate);
+
+  for (const candidate of candidates) {
+    const miniProfile = asRecord(candidate.miniProfile);
+    const profile = asRecord(candidate.profile);
+    for (const urn of [
+      candidate.profileUrn,
+      candidate.entityUrn,
+      miniProfile?.profileUrn,
+      miniProfile?.entityUrn,
+      profile?.profileUrn,
+      profile?.entityUrn,
+    ]) {
+      const normalized = normalizeProfileUrn(urn);
+      if (normalized) return normalized;
+    }
+  }
+
+  for (const candidate of candidates) {
+    const miniProfile = asRecord(candidate.miniProfile);
+    const profile = asRecord(candidate.profile);
+    for (const id of [candidate.plainId, candidate.id, miniProfile?.plainId, miniProfile?.id, profile?.plainId, profile?.id]) {
+      if (typeof id === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(id)) {
+        return `urn:li:fsd_profile:${id}`;
+      }
+    }
+  }
+
+  return null;
+}
+
+async function resolveAuthenticatedViewer(cookieString: string, csrfToken: string): Promise<ViewerLookupResult> {
+  const viewerResult = await safeFetch(LINKEDIN_VIEWER_URL, {
+    headers: buildLinkedInHeaders(cookieString, csrfToken, "application/json"),
+  });
+  if (!viewerResult.response) {
+    return { profileUrn: null, failure: viewerResult.failure, networkCode: viewerResult.networkCode };
+  }
+  if (!viewerResult.response.ok) {
+    return { profileUrn: null, failure: "upstream_http", httpStatus: viewerResult.response.status };
+  }
+
+  try {
+    const profileUrn = profileUrnFromViewerPayload(await viewerResult.response.json());
+    return profileUrn
+      ? { profileUrn }
+      : { profileUrn: null, failure: "invalid_response" };
+  } catch {
+    return { profileUrn: null, failure: "invalid_response" };
+  }
+}
+
+function inboxPaginationAvailability(collection: Record<string, unknown>): { available: boolean; mechanism: "next_link" | "sync_token" | "none" } {
+  const paging = asRecord(collection.paging);
+  const hasNextLink = Array.isArray(paging?.links) && paging.links.some((link) => {
+    const record = asRecord(link);
+    return record?.rel === "next" && typeof record.href === "string";
+  });
+  if (hasNextLink) return { available: true, mechanism: "next_link" };
+
+  const metadata = asRecord(collection.metadata);
+  const syncToken = collection.syncToken ?? metadata?.syncToken;
+  if (typeof syncToken === "string" && syncToken.length > 0) {
+    return { available: true, mechanism: "sync_token" };
+  }
+  return { available: false, mechanism: "none" };
 }
 
 async function getKnowledgeContext(): Promise<string> {
@@ -170,20 +290,26 @@ async function createEscalation(params: { conversationId: string; senderName: st
   } catch (err) { console.error("[cindy-escalation]", err); }
 }
 
-async function sendLinkedInMessage(cookieString: string, csrfToken: string, conversationUrn: string, replyText: string): Promise<boolean> {
+async function sendLinkedInMessage(
+  cookieString: string,
+  csrfToken: string,
+  viewerProfileUrn: string,
+  conversationUrn: string,
+  replyText: string
+): Promise<boolean> {
   const rawThreadId = conversationUrn.replace("urn:li:messagingThread:", "");
-  const fullConversationUrn = `urn:li:msg_conversation:(${MY_PROFILE_URN},${rawThreadId})`;
+  const fullConversationUrn = `urn:li:msg_conversation:(${viewerProfileUrn},${rawThreadId})`;
   const sendBody = JSON.stringify({
     message: { body: { attributes: [], text: replyText }, renderContentUnions: [], conversationUrn: fullConversationUrn, originToken: randomUUID() },
-    mailboxUrn: MY_PROFILE_URN,
+    mailboxUrn: viewerProfileUrn,
     trackingId: randomBytes(16).toString("binary"),
     dedupeByClientGeneratedToken: false,
   });
-  const sendRes = await safeFetch(
+  const sendResult = await safeFetch(
     "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage",
     { method: "POST", headers: buildSendHeaders(cookieString, csrfToken), body: sendBody }
   );
-  return !!(sendRes?.ok);
+  return !!sendResult.response?.ok;
 }
 
 // ── Routes ────────────────────────────────────────────────────────────────────
@@ -228,28 +354,104 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
     const csrfToken = extractJsessionId(cookieString) || "";
     if (!csrfToken) { res.status(400).json({ error: "Could not extract JSESSIONID from cookies." }); return; }
 
-    const apiRes = await safeFetch(LINKEDIN_API_URL, { headers: buildLinkedInHeaders(cookieString, csrfToken) });
-    if (!apiRes) {
-      const cindyBotId = await getBotId("cindy").catch(() => null);
-      if (cindyBotId) {
-        await supabase.from("bot_sessions").update({ status: "expired" }).eq("bot_id", cindyBotId).eq("session_type", "li_session");
-        await createSessionAlert("cindy", "LinkedIn");
+    const viewer = await resolveAuthenticatedViewer(cookieString, csrfToken);
+    if (!viewer.profileUrn) {
+      if (viewer.failure === "authentication") {
+        const cindyBotId = await getBotId("cindy").catch(() => null);
+        if (cindyBotId) {
+          await supabase.from("bot_sessions").update({ status: "expired" }).eq("bot_id", cindyBotId).eq("session_type", "li_session");
+          await createSessionAlert("cindy", "LinkedIn");
+        }
+        res.status(401).json({ error: "LinkedIn rejected the saved session." });
+      } else if (viewer.failure === "network") {
+        res.status(503).json({ error: "Unable to reach LinkedIn. The saved session was not changed." });
+      } else {
+        res.status(502).json({ error: "Could not determine the authenticated LinkedIn account." });
       }
-      res.status(401).json({ error: "LinkedIn rejected the request — cookies may be expired." });
       return;
     }
+
+    console.info("[cindy][inbox] Authenticated viewer resolved");
+    const inboxFetch = await safeFetch(buildInboxUrl(viewer.profileUrn), { headers: buildLinkedInHeaders(cookieString, csrfToken) });
+    if (!inboxFetch.response) {
+      if (inboxFetch.failure === "network") {
+        res.status(503).json({ error: "Unable to reach LinkedIn. The saved session was not changed." });
+        return;
+      }
+      if (inboxFetch.failure === "authentication") {
+        const cindyBotId = await getBotId("cindy").catch(() => null);
+        if (cindyBotId) {
+          await supabase.from("bot_sessions").update({ status: "expired" }).eq("bot_id", cindyBotId).eq("session_type", "li_session");
+          await createSessionAlert("cindy", "LinkedIn");
+        }
+        res.status(401).json({ error: "LinkedIn rejected the saved session." });
+        return;
+      }
+      res.status(502).json({ error: "LinkedIn returned an unexpected inbox response." });
+      return;
+    }
+
+    const apiRes = inboxFetch.response;
     if (!apiRes.ok) { res.status(apiRes.status === 401 ? 401 : 502).json({ error: `LinkedIn API returned ${apiRes.status}` }); return; }
 
-    const data = await apiRes.json();
-    let elements: any[] = data?.data?.messengerConversationsBySyncToken?.elements ?? data?.messengerConversationsBySyncToken?.elements ?? [];
-    const unread = elements.filter(conv => conv.unreadCount > 0 && conv.read !== true).map(conv => {
+    let data: unknown;
+    try {
+      data = await apiRes.json();
+    } catch {
+      res.status(502).json({ error: "LinkedIn returned an unreadable inbox response." });
+      return;
+    }
+
+    const root = asRecord(data);
+    const responseData = asRecord(root?.data);
+    if (Array.isArray(root?.errors) || Array.isArray(responseData?.errors)) {
+      res.status(502).json({ error: "LinkedIn returned an inbox query error." });
+      return;
+    }
+
+    const collection = asRecord(responseData?.messengerConversationsBySyncToken ?? root?.messengerConversationsBySyncToken);
+    if (!collection || !Array.isArray(collection.elements)) {
+      res.status(502).json({ error: "LinkedIn returned an unexpected inbox response." });
+      return;
+    }
+
+    const elements = collection.elements;
+    const pagination = inboxPaginationAvailability(collection);
+    const excluded = {
+      invalidConversation: 0,
+      notUnreadOrRead: 0,
+      missingLatestMessage: 0,
+      ownLatestMessage: 0,
+      emptyLatestMessage: 0,
+    };
+    let unreadConversationCount = 0;
+    const unread = elements.map((value) => {
+      const conv: any = asRecord(value);
+      if (!conv) {
+        excluded.invalidConversation += 1;
+        return null;
+      }
+      if (!(Number(conv.unreadCount) > 0) || conv.read === true) {
+        excluded.notUnreadOrRead += 1;
+        return null;
+      }
+      unreadConversationCount += 1;
       const messages = (conv.messages?.elements || []).sort((a: any, b: any) => (b.deliveredAt || 0) - (a.deliveredAt || 0));
       const latest = messages[0];
-      if (!latest) return null;
+      if (!latest) {
+        excluded.missingLatestMessage += 1;
+        return null;
+      }
       const senderUrn = latest.actor?.hostIdentityUrn || latest.sender?.hostIdentityUrn || "";
-      if (senderUrn === MY_PROFILE_URN) return null;
+      if (normalizeProfileUrn(senderUrn) === viewer.profileUrn) {
+        excluded.ownLatestMessage += 1;
+        return null;
+      }
       const messageText = latest.body?.text || "";
-      if (!messageText.trim()) return null;
+      if (!messageText.trim()) {
+        excluded.emptyLatestMessage += 1;
+        return null;
+      }
       return {
         conversationUrn: conv.backendUrn,
         messageText,
@@ -259,6 +461,15 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
         status: "unread",
       };
     }).filter(Boolean);
+
+    console.info("[cindy][inbox] Structural summary", {
+      conversationsReceived: elements.length,
+      unreadConversations: unreadConversationCount,
+      returnedUnread: unread.length,
+      excluded,
+      paginationAvailable: pagination.available,
+      paginationMechanism: pagination.mechanism,
+    });
 
     res.json({ success: true, unread, totalFetched: unread.length, checkedAt: new Date().toISOString() });
   } catch (err) { if (!res.headersSent && !res.destroyed) res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" }); }
@@ -309,7 +520,19 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
 
     if (autoSend === false) { res.json({ success: true, reply: replyText, sent: false, conversationUrn }); return; }
 
-    const sent = await sendLinkedInMessage(cookieString, csrfToken, conversationUrn, replyText);
+    const viewer = await resolveAuthenticatedViewer(cookieString, csrfToken);
+    if (!viewer.profileUrn) {
+      if (viewer.failure === "authentication") {
+        res.status(401).json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the saved session." });
+      } else if (viewer.failure === "network") {
+        res.status(503).json({ success: false, reply: replyText, sent: false, error: "Unable to reach LinkedIn. The saved session was not changed." });
+      } else {
+        res.status(502).json({ success: false, reply: replyText, sent: false, error: "Could not determine the authenticated LinkedIn account." });
+      }
+      return;
+    }
+
+    const sent = await sendLinkedInMessage(cookieString, csrfToken, viewer.profileUrn, conversationUrn, replyText);
     if (!sent) { res.json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the send request." }); return; }
 
     try {
