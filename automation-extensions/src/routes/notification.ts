@@ -21,7 +21,10 @@ router.get("/status", async (_req: Request, res: Response) => {
 
     // Build set of bot UUIDs that have an active session
     const activeBotIds = new Set<string>();
-    if (cindySession.data) activeBotIds.add(cindyId);
+    // An active row alone is not a renewal signal: a fingerprint backfill can
+    // update that row after an auth failure. Alert resolution is owned by the
+    // real session-replacement paths and the session watcher.
+    void cindySession;
 
     let pendingSessionAlerts = 0;
     let saLastAt: string | null = null;

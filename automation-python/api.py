@@ -34,6 +34,8 @@ sys.path.insert(0, SCRAPER_ROOT)
 from linkedin_scraper.core.browser import BrowserManager
 from linkedin_scraper.scrapers.person_posts import PersonPostsScraper
 from linkedin_scraper.scrapers.person import PersonScraper
+from session_fingerprint import browser_options, normalise_fingerprint
+from linkedin_audit import audit_linkedin_request, short_li_at_hash
 
 
 app = FastAPI(title="LinkedIn Automation Suite — Scraping & Cindy Engine")
@@ -139,6 +141,14 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
     async def async_scrape():
         from urllib.parse import urlparse, urlunparse
 
+        audit_hash = short_li_at_hash(cookie_string)
+
+        fingerprint = (
+            _cindy.get_session_fingerprint(cookie_string)
+            if _cindy is not None
+            else normalise_fingerprint(None, "")
+        )
+
         parsed = urlparse(profile_url)
         p_url = profile_url
         if not parsed.path.endswith('/'):
@@ -168,7 +178,7 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
             # LinkedIn's new React-based profile frontend detects headless Chromium
             # and serves a stripped page (~141KB) without Experience/Education/Skills.
             # Non-headless browsers get the full profile (~700KB+).
-            async with BrowserManager(headless=True) as browser:
+            async with BrowserManager(headless=True, **browser_options(fingerprint)) as browser:
                 await browser.context.add_cookies(cookies)
                 emit("browser", "Browser ready, cookies loaded", 8)
 
@@ -185,13 +195,19 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                 for _warmup_url in _warmup_urls:
                     try:
                         print(f"[api] Warm-up: trying {_warmup_url}", file=sys.stderr)
-                        await browser.page.goto(
+                        warmup_response = await browser.page.goto(
                             _warmup_url,
                             wait_until="domcontentloaded",
                             timeout=30000,
                         )
                         await asyncio.sleep(random.uniform(1.5, 2.5))
                         current_url = browser.page.url
+                        audit_linkedin_request(
+                            "python-scrape", "scrape-warmup", "GET", _warmup_url,
+                            warmup_response.status if warmup_response else None,
+                            li_at_hash=audit_hash,
+                            auth_redirect=any(path in current_url for path in ["/login", "/authwall", "/checkpoint", "/uas/"]),
+                        )
                         print(f"[api] Warm-up landed on: {current_url}", file=sys.stderr)
 
                         # Hard-fail if LinkedIn explicitly redirected to auth pages
@@ -222,6 +238,7 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                         break
 
                     except Exception as _wu_e:
+                        audit_linkedin_request("python-scrape", "scrape-warmup", "GET", _warmup_url, 0, li_at_hash=audit_hash)
                         _wu_str = str(_wu_e).lower()
                         print(f"[api] Warm-up error on {_warmup_url}: {_wu_e}", file=sys.stderr)
 
@@ -255,8 +272,16 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                         posts_scraper = PersonPostsScraper(browser.page)
                         for idx, purl in enumerate(post_urls):
                             emit("posts", f"Scraping post {idx+1}/{len(post_urls)}", 20 + int((idx/len(post_urls))*70))
+                            post_navigated = False
                             try:
-                                await browser.page.goto(purl, wait_until="domcontentloaded", timeout=60000)
+                                post_response = await browser.page.goto(purl, wait_until="domcontentloaded", timeout=60000)
+                                audit_linkedin_request(
+                                    "python-scrape", "scrape-post", "GET", purl,
+                                    post_response.status if post_response else None,
+                                    li_at_hash=audit_hash,
+                                    auth_redirect=any(path in browser.page.url for path in ["/login", "/authwall", "/checkpoint", "/uas/"]),
+                                )
+                                post_navigated = True
                                 await _human_pause(1.5, 3.0)
                                 await posts_scraper._click_all_see_more_buttons()
                                 
@@ -279,6 +304,8 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                                 else:
                                     print(f"[api] No text found for {purl}", file=sys.stderr)
                             except Exception as pe:
+                                if not post_navigated:
+                                    audit_linkedin_request("python-scrape", "scrape-post", "GET", purl, 0, li_at_hash=audit_hash)
                                 print(f"[api] Individual post error: {pe}", file=sys.stderr)
                                 
                     except Exception as e:
@@ -400,7 +427,8 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
         emit("done", f"Complete — {len(result['posts'])} posts, {len(result.get('comments', []))} comments", 100)
         return result
 
-    return asyncio.run(async_scrape())
+    runner = lambda: asyncio.run(async_scrape())
+    return _cindy.run_serialized_session_activity(runner) if _cindy is not None else runner()
 
 
 from concurrent.futures import ThreadPoolExecutor
@@ -505,7 +533,7 @@ class CindyCronRequest(BaseModel):
     conversationUrn: str = ""
     messageText: str = ""
     senderName: str = ""
-    intervalSeconds: int = 60
+    intervalSeconds: int = 300
 
 
 def _cindy_unavailable():
@@ -546,7 +574,7 @@ async def cindy_cron_action(body: CindyCronRequest):
         try:
             sb = _cindy._get_supabase()
             bot_id = _cindy._get_cindy_bot_id()
-            result = sb.from_("bot_settings").select("data").eq("bot_id", bot_id).maybe_single().execute()
+            result = _cindy._single(sb.from_("bot_settings").select("data").eq("bot_id", bot_id).limit(1).execute())
             cron_intervals = ((result.data or {}).get("data") or {}).get("cron_intervals") or {}
             if cron_intervals.get("cindy"):
                 interval = int(cron_intervals["cindy"])
@@ -560,7 +588,8 @@ async def cindy_cron_action(body: CindyCronRequest):
         except Exception as e:
             print(f"[api][cindy] Could not read DB interval: {e}", file=sys.stderr)
 
-        _cindy.start_cron(interval_seconds=interval)
+        if not _cindy.start_cron(interval_seconds=interval):
+            raise HTTPException(status_code=409, detail="Python Cindy cron is disabled while the Chrome extension relay is active. Set CINDY_ENGINE=python only for an isolated headless deployment.")
         return {"success": True, "running": True, "message": f"Cindy inbox cron started (interval={interval}s, engine=python-playwright)"}
 
     if action == "stop":
@@ -571,7 +600,14 @@ async def cindy_cron_action(body: CindyCronRequest):
         if not body.conversationUrn or not body.messageText:
             raise HTTPException(status_code=400, detail="conversationUrn and messageText are required")
         print(f"[api][cindy] send_followup → {body.senderName} ({body.conversationUrn[:40]})", file=sys.stderr, flush=True)
-        sent = await _cindy.send_follow_up_direct(body.conversationUrn, body.messageText, body.senderName)
+        # Run Playwright in its own thread + event loop (like the scraper does).
+        # On Windows uvicorn's loop cannot spawn the browser subprocess, which
+        # made every Node-dispatched follow-up fail with NotImplementedError.
+        def _send_sync() -> bool:
+            if sys.platform == "win32":
+                asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+            return asyncio.run(_cindy.send_follow_up_direct(body.conversationUrn, body.messageText, body.senderName))
+        sent = await asyncio.to_thread(_send_sync)
         return {"sent": sent}
 
     if action in ("reset-processed", "clear-memory"):

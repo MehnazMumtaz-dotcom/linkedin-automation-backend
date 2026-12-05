@@ -405,6 +405,9 @@ async function callCindyEngine(body: Record<string, unknown>, timeoutMs: number)
 
 router.post("/cron", async (req: Request, res: Response) => {
   const { action, botName: requested, recordId, customMessage } = req.body ?? {};
+  if (process.env.CINDY_ENGINE !== "python") {
+    return res.status(409).json({ success: false, error: "Follow-up dispatch is disabled while the Chrome extension relay is the Cindy engine." });
+  }
   try {
     if (action === "run-now") {
       const botName = isSuiteBot(requested) ? requested : DEFAULT_BOT;

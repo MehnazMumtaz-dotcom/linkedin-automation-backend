@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { extractVanityName, getLinkedInCookies } from "../lib/linkedin";
+import { isKnownFailedLinkedInSession } from "../lib/sessionState";
 
 const router = Router();
 
@@ -9,6 +10,10 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
     const cookieString = await getLinkedInCookies(req);
     if (!cookieString) {
       res.status(401).json({ error: "Not authenticated. Please log in again." });
+      return;
+    }
+    if (isKnownFailedLinkedInSession(cookieString)) {
+      res.status(401).json({ error: "Reconnect LinkedIn before making another scraper request." });
       return;
     }
 
@@ -75,6 +80,10 @@ router.post("/stream", async (req: Request, res: Response): Promise<void> => {
     const cookieString = await getLinkedInCookies(req);
     if (!cookieString) {
       res.status(401).json({ error: "Not authenticated. Please log in again." });
+      return;
+    }
+    if (isKnownFailedLinkedInSession(cookieString)) {
+      res.status(401).json({ error: "Reconnect LinkedIn before making another scraper request." });
       return;
     }
 

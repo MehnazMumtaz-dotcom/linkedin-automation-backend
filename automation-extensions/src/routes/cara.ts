@@ -18,8 +18,8 @@ function stripEmojis(text: string): string {
 // GET /api/cara — list profiles
 router.get("/", async (req: Request, res: Response): Promise<void> => {
   try {
-    const cookieString = await getLinkedInCookies(req);
-    if (!cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    // Read-only DB data — does not need a live LinkedIn session (it used to
+    // 401 and show "No personas yet" whenever the session had expired).
 
     const { data: profiles } = await supabase
       .from("profiles")
@@ -37,11 +37,12 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
 // GET /api/cara/personas
 router.get("/personas", async (req: Request, res: Response): Promise<void> => {
   try {
-    const cookieString = await getLinkedInCookies(req);
-    if (!cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    // Read-only DB data — does not need a live LinkedIn session (it used to
+    // 401 and show "No personas yet" whenever the session had expired).
 
-    const search = req.query.search as string | undefined;
-    const limit = parseInt(req.query.limit as string || "50");
+    // Strip characters that have meaning inside a PostgREST or() filter.
+    const search = (req.query.search as string | undefined)?.replace(/[,()*%\\]/g, " ").trim();
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string || "50") || 50, 1), 200);
 
     let q = supabase.from("cara_personas").select("*").order("last_updated", { ascending: false }).limit(limit);
     if (search) q = (q as any).or(`name.ilike.%${search}%,profile_url.ilike.%${search}%`);
@@ -72,8 +73,8 @@ router.delete("/personas", async (req: Request, res: Response): Promise<void> =>
 // GET /api/cara/chat-logs
 router.get("/chat-logs", async (req: Request, res: Response): Promise<void> => {
   try {
-    const cookieString = await getLinkedInCookies(req);
-    if (!cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    // Read-only DB data — does not need a live LinkedIn session (it used to
+    // 401 and show "No personas yet" whenever the session had expired).
 
     const personaId = req.query.personaId as string | undefined;
 

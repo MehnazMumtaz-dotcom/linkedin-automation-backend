@@ -1,6 +1,7 @@
 """Base scraper with common scraping functionality."""
 
 import asyncio
+import hashlib
 import logging
 from typing import Optional
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
@@ -17,8 +18,19 @@ from ..core import (
     retry_async,
 )
 from ..core.exceptions import AuthenticationError, ScrapingError
+from linkedin_audit import audit_linkedin_request
 
 logger = logging.getLogger(__name__)
+
+
+async def _session_hash(page: Page) -> Optional[str]:
+    """Return a redacted li_at identifier without logging or retaining its value."""
+    try:
+        cookies = await page.context.cookies("https://www.linkedin.com/")
+        value = next((cookie.get("value") for cookie in cookies if cookie.get("name") == "li_at"), None)
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8] if value else None
+    except Exception:
+        return None
 
 
 class BaseScraper:
@@ -169,8 +181,16 @@ class BaseScraper:
 
         logger.info(f"Navigating to: {url} (referer: {referer})")
         try:
-            await self.page.goto(url, wait_until=wait_until, timeout=timeout, referer=referer)  # type: ignore
+            response = await self.page.goto(url, wait_until=wait_until, timeout=timeout, referer=referer)  # type: ignore
+            landed = self.page.url
+            audit_linkedin_request(
+                "python-scrape", "navigate", "GET", url,
+                response.status if response else None,
+                li_at_hash=await _session_hash(self.page),
+                auth_redirect=any(path in landed for path in ["/login", "/authwall", "/checkpoint", "/uas/"]),
+            )
         except Exception as nav_err:
+            audit_linkedin_request("python-scrape", "navigate", "GET", url, 0, li_at_hash=await _session_hash(self.page))
             err_str = str(nav_err)
             if "ERR_TOO_MANY_REDIRECTS" in err_str:
                 raise ScrapingError(

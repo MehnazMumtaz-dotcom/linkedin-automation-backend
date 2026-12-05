@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import { broadcastSSE } from "./sseEmitter";
+import { shortSessionHash } from "./sessionHash";
 
 dotenv.config();
 
@@ -133,16 +134,20 @@ export function toCamel(obj: any): any {
 // Note: always read the NEWEST active row (order + limit 1). Older deployments
 // accumulated several bot_sessions rows per bot, and .maybeSingle() errors (and
 // returns null) when more than one row matches — which looked like "no session".
-export async function getBotSession(botName: string): Promise<any | null> {
-  const botId = await getBotId(botName);
-  const { data } = await supabase
+export function selectActiveLinkedInSession(client: any, botId: string): any {
+  return client
     .from("bot_sessions")
     .select("*")
     .eq("bot_id", botId)
+    .eq("session_type", "li_session")
     .eq("status", "active")
     .order("saved_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(1);
+}
+
+export async function getBotSession(botName: string): Promise<any | null> {
+  const botId = await getBotId(botName);
+  const { data } = await selectActiveLinkedInSession(supabase, botId).maybeSingle();
   return data ?? null;
 }
 
@@ -165,7 +170,9 @@ export async function saveLinkedInSession(params: {
     session_type: "li_session",
     raw_cookies: params.rawCookies,
     access_token: liAt,
-    extra_data: { ...(params.extra ?? {}), rawCookies: params.rawCookies },
+    // Realtime updates may omit `old`; retain a non-reversible marker so the
+    // watcher can recognise a true cookie replacement rather than metadata work.
+    extra_data: { ...(params.extra ?? {}), rawCookies: params.rawCookies, liAtHash: shortSessionHash(params.rawCookies) },
     status: params.status ?? "active",
     saved_at: params.savedAt ?? new Date().toISOString(),
   };
@@ -193,6 +200,19 @@ export async function saveLinkedInSession(params: {
   }
 
   const { data: inserted, error } = await supabase.from("bot_sessions").insert(row).select("id").single();
+  if (error?.code === "23505") {
+    // Another save (extension + login page, or a double click) inserted the row
+    // between our select and insert — update that row instead of failing.
+    const { data: updated, error: updErr } = await supabase
+      .from("bot_sessions")
+      .update(row)
+      .eq("bot_id", botId)
+      .eq("session_type", "li_session")
+      .select("id")
+      .limit(1);
+    if (updErr) throwSupabaseOperationError("update public.bot_sessions after conflict", updErr);
+    if (updated?.[0]?.id) return updated[0].id as string;
+  }
   if (error) throwSupabaseOperationError("insert public.bot_sessions", error);
   if (!inserted) throw new Error("Supabase insert public.bot_sessions returned no session id");
   return inserted.id as string;
@@ -204,6 +224,7 @@ export async function markSessionExpired(botName: string): Promise<void> {
     .from("bot_sessions")
     .update({ status: "expired" })
     .eq("bot_id", botId)
+    .eq("session_type", "li_session")
     .eq("status", "active");
 }
 

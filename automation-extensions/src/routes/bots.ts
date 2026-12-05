@@ -1,8 +1,11 @@
 import { Router, Request, Response } from "express";
-import { supabase, getCronIntervals, saveCronIntervals, saveLinkedInSession } from "../lib/supabase";
+import { supabase, getBotSession, getCronIntervals, saveCronIntervals, saveLinkedInSession } from "../lib/supabase";
 import { requireApiKey } from "../middleware/auth";
 import { resolveSessionAlert } from "../lib/sessionAlert";
 import { broadcastSSE } from "../lib/sseEmitter";
+import { normalizeSessionFingerprint } from "../lib/fingerprint";
+import { clearFailedLinkedInSession } from "../lib/sessionState";
+import { shortSessionHash } from "../lib/sessionHash";
 
 const router = Router();
 
@@ -20,6 +23,7 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
     const { data: sessions } = await supabase
       .from("bot_sessions")
       .select("bot_id, status, session_type, saved_at, extra_data, bots(name)")
+      .eq("session_type", "li_session")
       .eq("status", "active");
 
     const results: Record<string, any> = {
@@ -57,11 +61,12 @@ router.patch(
       return;
     }
 
-    const { cookies, fetchedAt, status, passcode } = req.body as {
+    const { cookies, fetchedAt, status, passcode, fingerprint } = req.body as {
       cookies: Record<string, string | null>;
       fetchedAt?: string;
       status?: string;
       passcode?: string;
+      fingerprint?: unknown;
     };
 
     if (!cookies || typeof cookies !== "object") {
@@ -72,47 +77,81 @@ router.patch(
     try {
       const { botName, sessionType } = COLLECTION_TO_BOT[collection];
 
-      // Strip null/empty values
+      // Strip null/empty values and anything that cannot be sent in a Cookie header
       const cookieFields: Record<string, string> = {};
       for (const [k, v] of Object.entries(cookies)) {
-        if (v !== null && v !== undefined && v !== "") cookieFields[k] = v;
+        if (typeof v !== "string") continue;
+        const name = k.trim();
+        const value = v.trim();
+        if (!name || !value || /[;\r\n]/.test(name) || /[;\r\n]/.test(value)) continue;
+        cookieFields[name] = value;
       }
 
-      const rawCookies = Object.entries(cookieFields)
-        .map(([k, v]) => `${k}=${v}`)
-        .join("; ");
-
-      // Validate LinkedIn cookie and extract the account name
-      let name = "LinkedIn User";
-      const { validateCookie } = await import("../lib/linkedin");
-      const vResult = await validateCookie(rawCookies);
-      if (vResult.valid) name = vResult.name ?? "LinkedIn User";
-
-      // rawCookies always included so all consumers (Python Cindy cron, auth GET
-      // fallback, scraper / Ceevee / Cara routes) read the same session.
-      const extra: Record<string, any> = { name, passcode: passcode ?? "1122", rawCookies };
-
-      const savedAt = fetchedAt ? new Date(fetchedAt).toISOString() : new Date().toISOString();
-
+      // Check the required cookies BEFORE doing any network/database work.
       if (!cookieFields.li_at || !cookieFields.JSESSIONID) {
         res.status(400).json({ error: "LinkedIn cookies li_at and JSESSIONID are required. Make sure you are logged in to linkedin.com." });
         return;
       }
 
+      const rawCookies = Object.entries(cookieFields)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+      const sessionFingerprint = normalizeSessionFingerprint(fingerprint, cookieFields.li_at);
+
+      // The normal Cindy path is the Chrome extension relay. Copying the
+      // browser session into Node merely for validation can itself revoke it,
+      // so raw server validation is opt-in for isolated debugging only.
+      let name = "LinkedIn User";
+      let verified = false;
+      if (process.env.ALLOW_SERVER_LINKEDIN === "true") {
+        try {
+          const { validateCookie } = await import("../lib/linkedin");
+          const vResult = await Promise.race([
+            validateCookie(rawCookies, sessionFingerprint),
+            new Promise<{ valid: false }>((resolve) => setTimeout(() => resolve({ valid: false }), 30_000)),
+          ]);
+          if (vResult.valid) {
+            verified = true;
+            name = vResult.name ?? "LinkedIn User";
+          }
+        } catch (vErr) {
+          console.warn("[BotAuth] Cookie validation skipped:", vErr instanceof Error ? vErr.message : vErr);
+        }
+      }
+
+      // rawCookies always included so all consumers (Python Cindy cron, auth GET
+      // fallback, scraper / Ceevee / Cara routes) read the same session.
+      const extra: Record<string, any> = {
+        name,
+        passcode: passcode ?? "1122",
+        rawCookies,
+        verified,
+        // Captured by the extension. Old clients receive a deterministic,
+        // session-bound fallback instead of a new random identity per request.
+        fingerprint: sessionFingerprint,
+      };
+
+      const parsedFetchedAt = fetchedAt ? new Date(fetchedAt) : null;
+      const savedAt = parsedFetchedAt && !Number.isNaN(parsedFetchedAt.getTime())
+        ? parsedFetchedAt.toISOString()
+        : new Date().toISOString();
+
+      const previous = await getBotSession(botName);
+      const previousHash = shortSessionHash(previous?.extra_data?.rawCookies ?? previous?.raw_cookies);
+      const wasActive = previous?.status === "active";
+
       // Replace the stored LinkedIn session (single row, see saveLinkedInSession)
       const sessionId = await saveLinkedInSession({ rawCookies, extra, savedAt, status: status ?? "active" });
+      const replaced = !wasActive || previousHash !== shortSessionHash(rawCookies);
+      if (replaced) {
+        clearFailedLinkedInSession(rawCookies);
+        await resolveSessionAlert(botName);
+        const g = globalThis as any;
+        g.cindy_inbox_sessionSuspended = false;
+        broadcastSSE("session-renewed", { botName, sessionType });
+      }
 
-      // Resume bot and resolve any pending session alerts
-      await resolveSessionAlert(botName);
-
-      // Clear in-memory suspended flags
-      const g = globalThis as any;
-      g.cindy_inbox_sessionSuspended = false;
-
-      // Notify frontend so it can auto-refresh auth state without a page reload
-      broadcastSSE("session-renewed", { botName, sessionType });
-
-      res.json({ success: true, message: vResult.valid ? `LinkedIn session saved for ${name}` : "LinkedIn session saved (could not verify account name)", id: sessionId });
+      res.json({ success: true, message: verified ? `LinkedIn session saved for ${name}` : "LinkedIn session saved (could not verify it with LinkedIn from the server — it will be checked on first use)", id: sessionId, verified });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown database error";
       console.error("[BotAuth] DB update failed:", { message });
@@ -128,7 +167,7 @@ router.get("/cron-intervals", async (_req: Request, res: Response): Promise<void
     const stored = await getCronIntervals();
 
     const intervals = {
-      cindy: stored?.cindy ?? 240,
+      cindy: Math.max(300, Number(stored?.cindy) || 300),
     };
 
     res.json({ success: true, intervals });
@@ -142,8 +181,8 @@ router.get("/cron-intervals", async (_req: Request, res: Response): Promise<void
 router.patch("/cron-intervals", async (req: Request, res: Response): Promise<void> => {
   try {
     const cindy = Number(req.body?.cindy);
-    if (!Number.isFinite(cindy) || cindy < 60) {
-      res.status(400).json({ error: "cindy interval (seconds, >= 60) is required" });
+    if (!Number.isFinite(cindy) || cindy < 300) {
+      res.status(400).json({ error: "cindy interval (seconds, >= 300) is required" });
       return;
     }
     await saveCronIntervals({ cindy });

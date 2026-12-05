@@ -1,21 +1,54 @@
 import { Router, Request as ExRequest, Response as ExResponse } from "express";
 import OpenAI from "openai";
 import { randomUUID, randomBytes } from "crypto";
-import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage } from "../lib/supabase";
+import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, registerFollowUpRecord } from "../lib/supabase";
 import { extractJsessionId, parseCookieString, getLinkedInCookies } from "../lib/linkedin";
 import { broadcastCronStatus } from "../lib/sseEmitter";
-import { createSessionAlert } from "../lib/sessionAlert";
+import { buildStableLinkedInHeaders, getSessionFingerprint } from "../lib/fingerprint";
+import { expireCindyLinkedInSession, isKnownFailedLinkedInSession, rememberFailedLinkedInSessionHash } from "../lib/sessionState";
+import { writeLinkedInAudit } from "../lib/linkedinAudit";
+import { parseUnread } from "../lib/cindyInbox";
+import { requireApiKey } from "../middleware/auth";
 
 const router = Router();
+
+const serverLinkedInAllowed = (): boolean => process.env.ALLOW_SERVER_LINKEDIN === "true";
+const pythonCindyEnabled = (): boolean => process.env.CINDY_ENGINE === "python";
+// The extension's alarm runs no more frequently than every five minutes. Keep
+// a small grace window so an active relay cannot briefly make the Python engine
+// eligible between normal alarm ticks.
+const RELAY_HEARTBEAT_MAX_AGE_MS = 7 * 60 * 1000;
+
+function relayActive(): boolean {
+  const last = (globalThis as any).cindy_relay_lastHeartbeat as number | undefined;
+  return typeof last === "number" && Date.now() - last < RELAY_HEARTBEAT_MAX_AGE_MS;
+}
 
 // ─── Python backend base URL ──────────────────────────────────────────────────
 function getPythonBase(): string {
   return process.env.PYTHON_BACKEND_URL || "http://127.0.0.1:8000";
 }
 
+/** Never run a raw Node LinkedIn request alongside the Playwright cron tick. */
+async function pythonTickRunning(): Promise<boolean> {
+  try {
+    const response = await fetch(`${getPythonBase()}/cindy/inbox/cron`, {
+      headers: { "ngrok-skip-browser-warning": "true" },
+      signal: AbortSignal.timeout(3000),
+    });
+    const status = await response.json() as { tickRunning?: unknown };
+    return status.tickRunning === true;
+  } catch {
+    // Do not block the existing UI path when Python is offline; its normal
+    // backend-unreachable handling remains responsible for that case.
+    return false;
+  }
+}
+
 // ─── Startup: sync Cindy's Python-side cron state into Node.js globals ────────
 // Without this, SSE broadcasts "Cindy running=false" until the first GET poll.
 setTimeout(async () => {
+  if (!pythonCindyEnabled()) return;
   try {
     const r = await fetch(`${getPythonBase()}/cindy/inbox/cron`, {
       headers: { "ngrok-skip-browser-warning": "true" },
@@ -39,7 +72,10 @@ const LINKEDIN_VIEWER_URL = "https://www.linkedin.com/voyager/api/me";
 const LINKEDIN_INBOX_API_BASE = "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql";
 const LINKEDIN_INBOX_QUERY_ID = "messengerConversations.0d5e6781bbee71c3e51c8843c6519f48";
 
-type CindyFetchFailure = "network" | "authentication" | "unexpected_response";
+// "forbidden" = HTTP 403. LinkedIn returns it for CSRF/JSESSIONID mismatches and
+// rate limiting as well as for dead sessions, so it must NOT expire the stored
+// session on its own (that is what made the inbox go blank after a good login).
+type CindyFetchFailure = "network" | "authentication" | "forbidden" | "unexpected_response";
 type CindyFetchResult =
   | { response: Response; failure?: never; networkCode?: never }
   | { response: null; failure: CindyFetchFailure; networkCode?: string };
@@ -55,81 +91,23 @@ function buildInboxUrl(profileUrn: string): string {
 
 // ── Human-like LinkedIn header helpers ───────────────────────────────────────
 
-const CHROME_UAS = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-];
-
-const VIEWPORT_PROFILES = [
-  { w: 1920, h: 1080, d: 1 },
-  { w: 1440, h: 900,  d: 1 },
-  { w: 1536, h: 864,  d: 1.25 },
-];
-
-const LI_CLIENT_VERSIONS = ["1.13.42791", "1.13.42890", "1.13.43012", "1.13.43150"];
-
-function pickRandom<T>(arr: T[]): T {
-  return arr[Math.floor(Math.random() * arr.length)];
+async function buildLinkedInHeaders(cookieString: string, csrfToken: string, accept = "application/graphql") {
+  const fingerprint = await getSessionFingerprint(cookieString);
+  return buildStableLinkedInHeaders(
+    cookieString,
+    csrfToken,
+    fingerprint,
+    accept,
+    "https://www.linkedin.com/messaging/",
+  );
 }
 
-function buildLiTrack(): string {
-  const vp = pickRandom(VIEWPORT_PROFILES);
-  const ver = pickRandom(LI_CLIENT_VERSIONS);
-  return JSON.stringify({
-    clientVersion: ver, mpVersion: ver, osName: "web",
-    timezoneOffset: 5, timezone: "Asia/Karachi",
-    deviceFormFactor: "DESKTOP", mpName: "voyager-web",
-    displayDensity: vp.d, displayWidth: vp.w, displayHeight: vp.h,
-  });
-}
-
-function buildLinkedInHeaders(cookieString: string, csrfToken: string, accept = "application/graphql") {
-  const ua = pickRandom(CHROME_UAS);
-  const chromeVer = ua.match(/Chrome\/([\d.]+)/)?.[1]?.split(".")[0] ?? "124";
-  return {
-    Cookie: cookieString,
-    "csrf-token": csrfToken,
-    Accept: accept,
-    "x-restli-protocol-version": "2.0.0",
-    "x-li-lang": "en_US",
-    "x-li-track": buildLiTrack(),
-    Referer: "https://www.linkedin.com/messaging/",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "same-origin",
-    "sec-fetch-dest": "empty",
-    "sec-ch-ua": `"Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}", "Not-A.Brand";v="99"`,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "Accept-Language": "en-US,en;q=0.9",
-    "User-Agent": ua,
-  };
-}
-
-function buildSendHeaders(cookieString: string, csrfToken: string) {
-  const ua = pickRandom(CHROME_UAS);
-  const chromeVer = ua.match(/Chrome\/([\d.]+)/)?.[1]?.split(".")[0] ?? "124";
-  return {
-    Cookie: cookieString,
-    "csrf-token": csrfToken,
-    "Content-Type": "text/plain;charset=UTF-8",
-    Accept: "application/json",
-    "x-restli-protocol-version": "2.0.0",
-    "x-li-lang": "en_US",
-    "x-li-track": buildLiTrack(),
-    Referer: "https://www.linkedin.com/messaging/",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "same-origin",
-    "sec-fetch-dest": "empty",
-    "sec-ch-ua": `"Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}", "Not-A.Brand";v="99"`,
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-ch-ua-mobile": "?0",
-    "Accept-Language": "en-US,en;q=0.9",
-    "User-Agent": ua,
-    "x-li-sync": "=true",
-    origin: "https://www.linkedin.com",
-  };
+async function buildSendHeaders(cookieString: string, csrfToken: string) {
+  const headers = await buildLinkedInHeaders(cookieString, csrfToken, "application/json");
+  headers["Content-Type"] = "text/plain;charset=UTF-8";
+  headers["x-li-sync"] = "=true";
+  headers.origin = "https://www.linkedin.com";
+  return headers;
 }
 
 function humanDelay(min = 500, max = 2500): Promise<void> {
@@ -154,29 +132,76 @@ function networkFailure(error: unknown): CindyFetchResult {
   return { response: null, failure: "network", networkCode };
 }
 
-async function safeFetch(url: string, options: RequestInit = {}): Promise<CindyFetchResult> {
+/**
+ * True when LinkedIn answers with Set-Cookie that deletes li_at — its way of
+ * saying "this session is logged out/expired". It does that on a 302 back to
+ * the same URL, so following the redirect loops until fetch gives up with
+ * "redirect count exceeded" — which used to be reported as a NETWORK error, so
+ * the UI showed an empty inbox instead of "session expired".
+ */
+export function linkedInDeletedSession(res: Response): boolean {
+  const cookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+  return cookies.some((c) => /^li_at=/i.test(c.trim()) && /(delete me|max-age=0|expires=thu, 01[- ]jan[- ]1970)/i.test(c));
+}
+
+function isRedirectLoop(error: unknown): boolean {
+  const cause = (error as { cause?: { message?: unknown } })?.cause;
+  return typeof cause?.message === "string" && /redirect count exceeded/i.test(cause.message);
+}
+
+/** A createMessage POST must never be followed/replayed after a redirect. */
+export function mayFollowLinkedInRedirect(method: string | undefined): boolean {
+  return (method ?? "GET").toUpperCase() === "GET";
+}
+
+async function safeFetch(
+  url: string,
+  options: RequestInit = {},
+  caller = "unknown",
+  rawCookies = "",
+): Promise<CindyFetchResult> {
+  const method = (options.method ?? "GET").toUpperCase();
   try {
-    const res = await fetch(url, { ...options, redirect: "manual" });
+    const res = await fetch(url, { ...options, redirect: "manual", signal: AbortSignal.timeout(45000) });
+    const liAtDeleted = linkedInDeletedSession(res);
+    const authRedirect = isCindyAuthUrl(res.headers.get("location") || "");
+    void writeLinkedInAudit({ client: "node", caller, method, url, status: res.status, liAtDeleted, authRedirect, rawCookies });
     if (res.status >= 300 && res.status < 400) {
+      if (liAtDeleted || authRedirect) {
+        console.warn("[cindy][inbox] LinkedIn invalidated the session (li_at deleted / auth redirect)");
+        return { response: null, failure: "authentication" };
+      }
+      if (!mayFollowLinkedInRedirect(method)) return { response: res };
       await new Promise(r => setTimeout(r, Math.floor(Math.random() * 1500) + 800));
       try {
-        const retry = await fetch(url, { ...options, redirect: "follow", signal: AbortSignal.timeout(15000) });
+        const retry = await fetch(url, { ...options, redirect: "follow", signal: AbortSignal.timeout(45000) });
         const finalUrl = retry.url || "";
-        if (isCindyAuthUrl(finalUrl) || retry.status === 401 || retry.status === 403) {
+        void writeLinkedInAudit({
+          client: "node", caller, method, url, status: retry.status,
+          liAtDeleted: linkedInDeletedSession(retry), authRedirect: isCindyAuthUrl(finalUrl), rawCookies,
+        });
+        if (isCindyAuthUrl(finalUrl) || retry.status === 401) {
           return { response: null, failure: "authentication" };
         }
+        if (retry.status === 403) return { response: null, failure: "forbidden" };
         const ct = retry.headers.get("content-type") || "";
         if (retry.ok && !ct.includes("json") && !ct.includes("graphql")) {
           return { response: null, failure: "unexpected_response" };
         }
         return { response: retry };
-      } catch (error) { return networkFailure(error); }
+      } catch (error) {
+        // An endless redirect means LinkedIn keeps rejecting the cookies.
+        if (isRedirectLoop(error)) return { response: null, failure: "authentication" };
+        return networkFailure(error);
+      }
     }
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401) {
       return { response: null, failure: "authentication" };
     }
+    if (res.status === 403) return { response: null, failure: "forbidden" };
     return { response: res };
   } catch (error) {
+    void writeLinkedInAudit({ client: "node", caller, method, url, status: null, liAtDeleted: false, authRedirect: false, rawCookies });
     return networkFailure(error);
   }
 }
@@ -234,10 +259,10 @@ function profileUrnFromViewerPayload(payload: unknown): string | null {
   return null;
 }
 
-async function resolveAuthenticatedViewer(cookieString: string, csrfToken: string): Promise<ViewerLookupResult> {
+async function resolveAuthenticatedViewer(cookieString: string, csrfToken: string, caller: string): Promise<ViewerLookupResult> {
   const viewerResult = await safeFetch(LINKEDIN_VIEWER_URL, {
-    headers: buildLinkedInHeaders(cookieString, csrfToken, "application/json"),
-  });
+    headers: await buildLinkedInHeaders(cookieString, csrfToken, "application/json"),
+  }, caller, cookieString);
   if (!viewerResult.response) {
     return { profileUrn: null, failure: viewerResult.failure, networkCode: viewerResult.networkCode };
   }
@@ -290,15 +315,18 @@ async function createEscalation(params: { conversationId: string; senderName: st
   } catch (err) { console.error("[cindy-escalation]", err); }
 }
 
+type SendLinkedInMessageResult = { sent: boolean; authenticationFailure: boolean };
+
 async function sendLinkedInMessage(
   cookieString: string,
   csrfToken: string,
   viewerProfileUrn: string,
   conversationUrn: string,
   replyText: string
-): Promise<boolean> {
-  const rawThreadId = conversationUrn.replace("urn:li:messagingThread:", "");
-  const fullConversationUrn = `urn:li:msg_conversation:(${viewerProfileUrn},${rawThreadId})`;
+): Promise<SendLinkedInMessageResult> {
+  const fullConversationUrn = conversationUrn.startsWith("urn:li:msg_conversation:")
+    ? conversationUrn
+    : `urn:li:msg_conversation:(${viewerProfileUrn},${conversationUrn.replace("urn:li:messagingThread:", "")})`;
   const sendBody = JSON.stringify({
     message: { body: { attributes: [], text: replyText }, renderContentUnions: [], conversationUrn: fullConversationUrn, originToken: randomUUID() },
     mailboxUrn: viewerProfileUrn,
@@ -307,9 +335,42 @@ async function sendLinkedInMessage(
   });
   const sendResult = await safeFetch(
     "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage",
-    { method: "POST", headers: buildSendHeaders(cookieString, csrfToken), body: sendBody }
+    { method: "POST", headers: await buildSendHeaders(cookieString, csrfToken), body: sendBody },
+    "send",
+    cookieString,
   );
-  return !!sendResult.response?.ok;
+  return {
+    sent: !!sendResult.response?.ok,
+    authenticationFailure: sendResult.failure === "authentication",
+  };
+}
+
+async function generateRelayReply(conversationUrn: string, messageText: string, senderName: string): Promise<string> {
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (!openaiKey) throw new Error("OPENAI_API_KEY not configured.");
+  const knowledgeCtx = await getKnowledgeContext();
+  const systemPrompt =
+    "You are Cindy, a professional LinkedIn assistant for Ammar Sharif at SparkoSol. Reply briefly, warmly and professionally. Keep replies under 3 sentences. No emojis.\n\n"
+    + knowledgeCtx
+    + "\n\n--- ESCALATION RULES (READ CAREFULLY) ---\n"
+    + "RULE 1 — SOCIAL CHAT: For greetings, small talk, pleasantries, or clearly personal/casual questions — respond naturally WITHOUT ##ESCALATE##.\n\n"
+    + "RULE 2 — KB SAYS ESCALATE: If a Knowledge Base entry for the topic says anything like 'Send Notification for Human Approval', 'notify', 'escalate', 'human review', or 'get back to you' — you MUST include ##ESCALATE## at the end: \"<your warm reply> ##ESCALATE## <short reason>\"\n\n"
+    + "RULE 3 — UNKNOWN BUSINESS QUESTION: For business questions (pricing, discounts, services, technical details) NOT in the Knowledge Base — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
+    + "RULE 4 — KNOWN, NO ESCALATION: For business questions the Knowledge Base answers completely (no escalation instruction) — answer using KB content, no ##ESCALATE## needed.\n\n"
+    + "IMPORTANT: ##ESCALATE## is stripped before sending — the prospect never sees it. When in doubt, escalate.";
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${openaiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 150, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: `Reply to this LinkedIn message from ${senderName}: ${messageText}` }] }),
+  });
+  const data = await response.json() as any;
+  let reply = (data.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
+  if (reply.includes("##ESCALATE##")) {
+    const [visible, reason] = reply.split("##ESCALATE##");
+    reply = visible.trim();
+    await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason: (reason || "Out-of-context query").trim() });
+  }
+  return reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 }
 
 // ── Routes ────────────────────────────────────────────────────────────────────
@@ -348,23 +409,33 @@ router.post("/generate", async (req: ExRequest, res: ExResponse): Promise<void> 
 // GET /api/cindy/inbox — fetch unread conversations (Node.js, used by UI)
 router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
   try {
+    if (!serverLinkedInAllowed()) {
+      res.status(409).json({ error: "LinkedIn inbox access is provided by the Chrome extension relay. Keep the extension enabled in this browser." });
+      return;
+    }
     const cookieString = await getLinkedInCookies(req);
     if (!cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    if (isKnownFailedLinkedInSession(cookieString)) {
+      res.status(401).json({ error: "Reconnect LinkedIn before making another server request." });
+      return;
+    }
+    if (await pythonTickRunning()) {
+      res.status(409).json({ error: "Cindy is checking the inbox. Try again once the current tick finishes." });
+      return;
+    }
 
     const csrfToken = extractJsessionId(cookieString) || "";
     if (!csrfToken) { res.status(400).json({ error: "Could not extract JSESSIONID from cookies." }); return; }
 
-    const viewer = await resolveAuthenticatedViewer(cookieString, csrfToken);
+    const viewer = await resolveAuthenticatedViewer(cookieString, csrfToken, "inbox-get-viewer");
     if (!viewer.profileUrn) {
       if (viewer.failure === "authentication") {
-        const cindyBotId = await getBotId("cindy").catch(() => null);
-        if (cindyBotId) {
-          await supabase.from("bot_sessions").update({ status: "expired" }).eq("bot_id", cindyBotId).eq("session_type", "li_session");
-          await createSessionAlert("cindy", "LinkedIn");
-        }
+        await expireCindyLinkedInSession(cookieString);
         res.status(401).json({ error: "LinkedIn rejected the saved session." });
       } else if (viewer.failure === "network") {
         res.status(503).json({ error: "Unable to reach LinkedIn. The saved session was not changed." });
+      } else if (viewer.failure === "forbidden") {
+        res.status(502).json({ error: "LinkedIn refused the request (403). The session was kept — refresh it from the extension (Replace in DB) if this keeps happening." });
       } else {
         res.status(502).json({ error: "Could not determine the authenticated LinkedIn account." });
       }
@@ -372,19 +443,19 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
     }
 
     console.info("[cindy][inbox] Authenticated viewer resolved");
-    const inboxFetch = await safeFetch(buildInboxUrl(viewer.profileUrn), { headers: buildLinkedInHeaders(cookieString, csrfToken) });
+    const inboxFetch = await safeFetch(buildInboxUrl(viewer.profileUrn), { headers: await buildLinkedInHeaders(cookieString, csrfToken) }, "inbox-get", cookieString);
     if (!inboxFetch.response) {
       if (inboxFetch.failure === "network") {
         res.status(503).json({ error: "Unable to reach LinkedIn. The saved session was not changed." });
         return;
       }
       if (inboxFetch.failure === "authentication") {
-        const cindyBotId = await getBotId("cindy").catch(() => null);
-        if (cindyBotId) {
-          await supabase.from("bot_sessions").update({ status: "expired" }).eq("bot_id", cindyBotId).eq("session_type", "li_session");
-          await createSessionAlert("cindy", "LinkedIn");
-        }
+        await expireCindyLinkedInSession(cookieString);
         res.status(401).json({ error: "LinkedIn rejected the saved session." });
+        return;
+      }
+      if (inboxFetch.failure === "forbidden") {
+        res.status(502).json({ error: "LinkedIn refused the inbox request (403). The session was kept — refresh it from the extension (Replace in DB) if this keeps happening." });
         return;
       }
       res.status(502).json({ error: "LinkedIn returned an unexpected inbox response." });
@@ -402,6 +473,11 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
       return;
     }
 
+    const parsedUnread = parseUnread(data, viewer.profileUrn);
+    console.info("[cindy][inbox] Structural summary", parsedUnread.summary);
+    res.json({ success: true, unread: parsedUnread.unread, totalFetched: parsedUnread.unread.length, checkedAt: new Date().toISOString() });
+    return;
+
     const root = asRecord(data);
     const responseData = asRecord(root?.data);
     if (Array.isArray(root?.errors) || Array.isArray(responseData?.errors)) {
@@ -409,13 +485,14 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
       return;
     }
 
-    const collection = asRecord(responseData?.messengerConversationsBySyncToken ?? root?.messengerConversationsBySyncToken);
-    if (!collection || !Array.isArray(collection.elements)) {
+    const maybeCollection = asRecord(responseData?.messengerConversationsBySyncToken ?? root?.messengerConversationsBySyncToken);
+    if (!maybeCollection || !Array.isArray(maybeCollection?.elements)) {
       res.status(502).json({ error: "LinkedIn returned an unexpected inbox response." });
       return;
     }
 
-    const elements = collection.elements;
+    const collection = maybeCollection as Record<string, any>;
+    const elements = collection.elements as any[];
     const pagination = inboxPaginationAvailability(collection);
     const excluded = {
       invalidConversation: 0,
@@ -425,35 +502,45 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
       emptyLatestMessage: 0,
     };
     let unreadConversationCount = 0;
-    const unread = elements.map((value) => {
+    const unread = elements.map((value: any) => {
       const conv: any = asRecord(value);
       if (!conv) {
         excluded.invalidConversation += 1;
         return null;
       }
-      if (!(Number(conv.unreadCount) > 0) || conv.read === true) {
+      // A conversation is unread when LinkedIn says read === false OR it has an
+      // unread counter. The old check required BOTH unreadCount > 0 and read !== true,
+      // so threads marked "unread" manually (unreadCount 0, read false) and
+      // payloads without unreadCount were silently dropped.
+      const unreadCount = Number(conv.unreadCount ?? 0);
+      const isUnread = conv.read === false || unreadCount > 0;
+      if (!isUnread) {
         excluded.notUnreadOrRead += 1;
         return null;
       }
       unreadConversationCount += 1;
-      const messages = (conv.messages?.elements || []).sort((a: any, b: any) => (b.deliveredAt || 0) - (a.deliveredAt || 0));
-      const latest = messages[0];
-      if (!latest) {
+      const messages = [...(conv.messages?.elements || [])].sort((a: any, b: any) => (b.deliveredAt || 0) - (a.deliveredAt || 0));
+      const isOwn = (m: any) => normalizeProfileUrn(m?.actor?.hostIdentityUrn || m?.sender?.hostIdentityUrn || "") === viewer.profileUrn;
+      if (!messages[0]) {
         excluded.missingLatestMessage += 1;
         return null;
       }
-      const senderUrn = latest.actor?.hostIdentityUrn || latest.sender?.hostIdentityUrn || "";
-      if (normalizeProfileUrn(senderUrn) === viewer.profileUrn) {
+      // We already answered — the newest message in the thread is ours.
+      if (isOwn(messages[0])) {
         excluded.ownLatestMessage += 1;
         return null;
       }
-      const messageText = latest.body?.text || "";
+      const latest = messages[0];
+      const senderUrn = latest.actor?.hostIdentityUrn || latest.sender?.hostIdentityUrn || "";
+      // Text messages only carry body.text; attachments/InMail subjects may not.
+      const messageText = latest.body?.text || latest.subject || conv.lastMessage?.body?.text || "";
       if (!messageText.trim()) {
         excluded.emptyLatestMessage += 1;
         return null;
       }
       return {
-        conversationUrn: conv.backendUrn,
+        conversationUrn: conv.backendUrn || conv.entityUrn,
+        unreadCount,
         messageText,
         senderName: `${latest.actor?.participantType?.member?.firstName?.text || "there"} ${latest.actor?.participantType?.member?.lastName?.text || ""}`.trim(),
         senderUrn,
@@ -478,11 +565,20 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
 // POST /api/cindy/inbox — generate + send AI reply (UI-triggered, stays in Node.js)
 router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
   try {
-    const cookieString = await getLinkedInCookies(req);
-    if (!cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    const allowServerLinkedIn = serverLinkedInAllowed();
+    const cookieString = allowServerLinkedIn ? await getLinkedInCookies(req) : null;
+    if (allowServerLinkedIn && !cookieString) { res.status(401).json({ error: "Not authenticated." }); return; }
+    if (allowServerLinkedIn && cookieString && isKnownFailedLinkedInSession(cookieString)) {
+      res.status(401).json({ success: false, sent: false, error: "Reconnect LinkedIn before making another server request." });
+      return;
+    }
+    if (allowServerLinkedIn && await pythonTickRunning()) {
+      res.status(409).json({ success: false, sent: false, error: "Cindy is checking the inbox. Try again once the current tick finishes." });
+      return;
+    }
 
-    const csrfToken = extractJsessionId(cookieString) || "";
-    if (!csrfToken) { res.status(400).json({ error: "Could not extract JSESSIONID from cookies." }); return; }
+    const csrfToken = cookieString ? extractJsessionId(cookieString) || "" : "";
+    if (allowServerLinkedIn && !csrfToken) { res.status(400).json({ error: "Could not extract JSESSIONID from cookies." }); return; }
 
     const { conversationUrn, messageText, senderName, autoSend } = req.body;
     if (!conversationUrn || !messageText) { res.status(400).json({ error: "conversationUrn and messageText are required." }); return; }
@@ -518,11 +614,17 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
 
     const replyText = rawReply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 
-    if (autoSend === false) { res.json({ success: true, reply: replyText, sent: false, conversationUrn }); return; }
+    // The default flow only generates text here. The extension relays the actual
+    // browser-tab send and then calls /relay/sent to persist the result.
+    if (autoSend === false || !allowServerLinkedIn) {
+      res.json({ success: true, reply: replyText, sent: false, requiresRelay: !allowServerLinkedIn, conversationUrn });
+      return;
+    }
 
-    const viewer = await resolveAuthenticatedViewer(cookieString, csrfToken);
+    const viewer = await resolveAuthenticatedViewer(cookieString!, csrfToken, "inbox-post-viewer");
     if (!viewer.profileUrn) {
       if (viewer.failure === "authentication") {
+        await expireCindyLinkedInSession(cookieString);
         res.status(401).json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the saved session." });
       } else if (viewer.failure === "network") {
         res.status(503).json({ success: false, reply: replyText, sent: false, error: "Unable to reach LinkedIn. The saved session was not changed." });
@@ -532,8 +634,16 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
       return;
     }
 
-    const sent = await sendLinkedInMessage(cookieString, csrfToken, viewer.profileUrn, conversationUrn, replyText);
-    if (!sent) { res.json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the send request." }); return; }
+    const sendResult = await sendLinkedInMessage(cookieString!, csrfToken, viewer.profileUrn, conversationUrn, replyText);
+    if (!sendResult.sent) {
+      if (sendResult.authenticationFailure) {
+        await expireCindyLinkedInSession(cookieString);
+        res.status(401).json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the saved session." });
+      } else {
+        res.json({ success: false, reply: replyText, sent: false, error: "LinkedIn rejected the send request." });
+      }
+      return;
+    }
 
     try {
       const convId = await getOrCreateConversation("cindy", conversationUrn, "", senderName || "Unknown");
@@ -546,11 +656,82 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
 });
 
 // ── Inbox cron — fully delegated to Python Playwright backend ─────────────────
-// The cron tick, cookie management, message sending, follow-ups all run in
+// ── Extension relay ─────────────────────────────────────────────────────────
+// The relay submits data that the user's real LinkedIn tab already fetched.
+// These endpoints never make a LinkedIn request.
+router.post("/relay/auth-failed", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
+  rememberFailedLinkedInSessionHash(req.body?.liAtHash);
+  await expireCindyLinkedInSession(null);
+  res.status(401).json({ success: false, error: "LinkedIn session expired — log in to LinkedIn in this browser." });
+});
+
+router.post("/relay/heartbeat", requireApiKey, (_req: ExRequest, res: ExResponse): void => {
+  (globalThis as any).cindy_relay_lastHeartbeat = Date.now();
+  broadcastCronStatus();
+  res.json({ success: true, relayActive: true });
+});
+
+router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
+  try {
+    const rawInbox = req.body?.rawInbox;
+    const viewerUrn = typeof req.body?.viewerUrn === "string" ? req.body.viewerUrn : "";
+    if (!rawInbox || !viewerUrn) { res.status(400).json({ error: "rawInbox and viewerUrn are required." }); return; }
+    const parsed = parseUnread(rawInbox, viewerUrn);
+    console.info("[cindy][relay] Structural summary", parsed.summary);
+    if (req.query.preview === "1" || req.body?.preview === true) {
+      res.json({ success: true, unread: parsed.unread, totalFetched: parsed.unread.length, checkedAt: new Date().toISOString(), summary: parsed.summary });
+      return;
+    }
+    const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
+    for (const message of parsed.unread) {
+      if (await isMessageProcessed("cindy", message.messageId)) continue;
+      toSend.push({ ...message, replyText: await generateRelayReply(message.conversationUrn, message.messageText, message.senderName) });
+    }
+    res.json({ success: true, toSend, summary: parsed.summary });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : "Could not prepare relay replies." });
+  }
+});
+
+router.post("/relay/sent", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
+  try {
+    const { conversationUrn, messageId, messageText, replyText, senderName, senderUrn } = req.body ?? {};
+    if (![conversationUrn, messageId, messageText, replyText].every((value) => typeof value === "string" && value.trim())) {
+      res.status(400).json({ error: "conversationUrn, messageId, messageText, and replyText are required." });
+      return;
+    }
+    const newlyProcessed = await markMessageProcessed("cindy", messageId, conversationUrn);
+    if (!newlyProcessed) { res.json({ success: true, duplicate: true }); return; }
+    const conversationId = await getOrCreateConversation("cindy", conversationUrn, senderUrn || "", senderName || "Unknown");
+    await appendMessage(conversationId, "prospect", messageText, "linkedin_inbox");
+    await appendMessage(conversationId, "cindy", replyText, "cindy_auto");
+    await registerFollowUpRecord("cindy", senderUrn || conversationUrn, senderName || "Unknown", messageId, messageText, new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString());
+    res.json({ success: true, duplicate: false, persistedAt: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : "Could not persist relay result." });
+  }
+});
+
+// The legacy cron tick, cookie management, message sending, follow-ups run in
 // Python using a Playwright browser context (mirrors the Scraper bot approach).
 
 // GET /api/cindy/inbox/cron — proxy status from Python
 router.get("/inbox/cron", async (_req: ExRequest, res: ExResponse): Promise<void> => {
+  if (!pythonCindyEnabled()) {
+    const g = globalThis as any;
+    res.json({
+      running: Boolean(g.cindy_relay_cron_enabled),
+      relayActive: relayActive(),
+      relayCronEnabled: Boolean(g.cindy_relay_cron_enabled),
+      engine: "extension",
+      sessionSuspended: false,
+      tickRunning: false,
+      lastRun: g.cindy_relay_lastRun ?? null,
+      logs: [],
+      processedCount: 0,
+    });
+    return;
+  }
   try {
     const pyBase = getPythonBase();
     console.log(`[cindy-cron-proxy] GET status → ${pyBase}/cindy/inbox/cron`);
@@ -581,6 +762,26 @@ router.get("/inbox/cron", async (_req: ExRequest, res: ExResponse): Promise<void
 router.post("/inbox/cron", async (req: ExRequest, res: ExResponse): Promise<void> => {
   const { action, conversationUrn, messageText, senderName } = req.body;
   console.log(`[cindy-cron-proxy] POST action=${action}`);
+
+  if (!pythonCindyEnabled()) {
+    const g = globalThis as any;
+    if (action === "start") g.cindy_relay_cron_enabled = true;
+    if (action === "stop") g.cindy_relay_cron_enabled = false;
+    g.cindy_relay_lastRun = action === "start" ? new Date().toISOString() : g.cindy_relay_lastRun ?? null;
+    broadcastCronStatus();
+    res.json({
+      success: action === "start" || action === "stop",
+      running: Boolean(g.cindy_relay_cron_enabled),
+      relayActive: relayActive(),
+      engine: "extension",
+      error: action === "start" || action === "stop" ? undefined : "This action is available only when CINDY_ENGINE=python.",
+    });
+    return;
+  }
+  if (relayActive() && action === "start") {
+    res.status(409).json({ success: false, error: "Chrome extension relay is active; Python Cindy cron is disabled to prevent parallel LinkedIn clients." });
+    return;
+  }
 
   try {
     const pyBase = getPythonBase();

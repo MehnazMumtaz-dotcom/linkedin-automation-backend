@@ -18,6 +18,7 @@ in a background daemon thread.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -31,6 +32,9 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import requests
+
+from session_fingerprint import browser_options, li_track, normalise_fingerprint
+from linkedin_audit import audit_linkedin_request, short_li_at_hash
 
 # ─── Bootstrap: load .env — try multiple locations ───────────────────────────
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -61,13 +65,106 @@ if sys.platform == "win32":
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 
-MY_PROFILE_URN = "urn:li:fsd_profile:ACoAAGUt7KsBAHMQRodG7z6z8EjY3JaOMFu5TmM"
+# The mailbox URN is resolved at runtime from /voyager/api/me for whichever
+# LinkedIn account the stored session belongs to. It used to be hard-coded to
+# one developer's profile, so with any other account the cron queried a mailbox
+# it had no access to (no unread messages ever showed up), could not tell its
+# own messages apart from the prospect's, and sent replies with a wrong URN.
+LINKEDIN_VIEWER_URL = "https://www.linkedin.com/voyager/api/me"
+LINKEDIN_INBOX_API_BASE = "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql"
+LINKEDIN_INBOX_QUERY_ID = "messengerConversations.0d5e6781bbee71c3e51c8843c6519f48"
 
-LINKEDIN_INBOX_URL = (
-    "https://www.linkedin.com/voyager/api/voyagerMessagingGraphQL/graphql"
-    "?queryId=messengerConversations.0d5e6781bbee71c3e51c8843c6519f48"
-    "&variables=(mailboxUrn:urn%3Ali%3Afsd_profile%3AACoAAGUt7KsBAHMQRodG7z6z8EjY3JaOMFu5TmM)"
-)
+
+def _build_inbox_url(profile_urn: str) -> str:
+    from urllib.parse import quote
+    return (
+        f"{LINKEDIN_INBOX_API_BASE}?queryId={LINKEDIN_INBOX_QUERY_ID}"
+        f"&variables=(mailboxUrn:{quote(profile_urn, safe='')})"
+    )
+
+
+def _normalize_profile_urn(value) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    if value.startswith("urn:li:fsd_profile:"):
+        return value
+    for prefix in ("urn:li:fs_miniProfile:", "urn:li:fs_profile:"):
+        if value.startswith(prefix):
+            return "urn:li:fsd_profile:" + value[len(prefix):]
+    return None
+
+
+def _profile_urn_from_viewer_payload(payload) -> Optional[str]:
+    """Same lookup order as the Node service (routes/cindy.ts)."""
+    if not isinstance(payload, dict):
+        return None
+    candidates = [payload]
+    d1 = payload.get("data")
+    if isinstance(d1, dict):
+        candidates.append(d1)
+        d2 = d1.get("data")
+        if isinstance(d2, dict):
+            candidates.append(d2)
+
+    def _sub(c, key):
+        v = c.get(key)
+        return v if isinstance(v, dict) else {}
+
+    for c in candidates:
+        mini, prof = _sub(c, "miniProfile"), _sub(c, "profile")
+        for urn in (c.get("profileUrn"), c.get("entityUrn"), mini.get("profileUrn"), mini.get("entityUrn"),
+                    prof.get("profileUrn"), prof.get("entityUrn")):
+            n = _normalize_profile_urn(urn)
+            if n:
+                return n
+    for c in candidates:
+        mini, prof = _sub(c, "miniProfile"), _sub(c, "profile")
+        for pid in (c.get("plainId"), c.get("id"), mini.get("plainId"), mini.get("id"), prof.get("plainId"), prof.get("id")):
+            if isinstance(pid, str) and re.fullmatch(r"[A-Za-z0-9_-]{4,128}", pid):
+                return f"urn:li:fsd_profile:{pid}"
+    for item in payload.get("included") or []:
+        if isinstance(item, dict):
+            n = _normalize_profile_urn(item.get("entityUrn"))
+            if n:
+                return n
+    return None
+
+
+def _sender_urn(message: dict) -> str:
+    return (
+        (message.get("actor") or {}).get("hostIdentityUrn")
+        or (message.get("sender") or {}).get("hostIdentityUrn")
+        or ""
+    )
+
+
+def _is_own_message(message: dict, viewer_urn: str) -> bool:
+    return _normalize_profile_urn(_sender_urn(message)) == viewer_urn
+
+
+def _is_system_or_promo(conversation: dict, message: dict, sender_name: str) -> bool:
+    """Exclude LinkedIn-owned, sponsored, and organization message threads."""
+    category_values = [
+        conversation.get("category"), conversation.get("conversationType"),
+        conversation.get("type"), conversation.get("subtype"),
+        message.get("messageType"), message.get("messageSubtype"),
+    ]
+    category = " ".join(str(value) for value in category_values if isinstance(value, str)).lower()
+    if re.search(r"sponsor|promotion|advertis|inmail[_-]?sponsor", category):
+        return True
+    actor = message.get("actor") or message.get("sender") or {}
+    participant = actor.get("participantType") or {}
+    if isinstance(participant, dict) and any(participant.get(key) for key in ("organization", "company", "page")):
+        return True
+    sender_urn = _sender_urn(message)
+    if re.search(r"urn:li:(organization|company|fsd_company):", sender_urn, re.I):
+        return True
+    return bool(re.search(r"\b(linkedin|linkedin team|linkedin member|linkedin jobs)\b", sender_name, re.I))
+
+
+def _extract_li_at(raw: str) -> str:
+    m = re.search(r"(?:^|;\s*)li_at=([^;]+)", raw or "")
+    return m.group(1).strip().strip('"') if m else ""
 LINKEDIN_SEND_URL = (
     "https://www.linkedin.com/voyager/api/voyagerMessagingDashMessengerMessages"
     "?action=createMessage"
@@ -89,24 +186,6 @@ DEFAULT_FOLLOWUP_TEMPLATES = {
     5: "Hi {{user_name}}, this will be my last follow-up. If you ever want to reconnect, don't hesitate to reach out. Wishing you all the best!",
 }
 
-_CHROME_UAS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-]
-
-_VIEWPORT_PROFILES = [
-    {"w": 1920, "h": 1080, "d": 1.0},
-    {"w": 1440, "h": 900,  "d": 1.0},
-    {"w": 1536, "h": 864,  "d": 1.25},
-    {"w": 2560, "h": 1440, "d": 1.5},
-]
-
-_LI_CLIENT_VERSIONS = [
-    "1.13.42791", "1.13.42890", "1.13.43012", "1.13.43150", "1.13.43299",
-]
-
 # ─── Module-level state (shared across the FastAPI process) ───────────────────
 
 _state: dict = {
@@ -118,11 +197,43 @@ _state: dict = {
     "processing_convs": set(),
     "processed_message_ids": set(),
     "session_suspended": False,
+    # li_at of the session that failed: the cron only resumes once a NEW
+    # session (different li_at) is stored, instead of retrying the dead one
+    # every tick and re-creating the same alert.
+    "suspended_li_at": None,
     "network_errors": 0,
+    "viewer_urn": None,
 }
 
 _cron_thread: Optional[threading.Thread] = None
 _stop_event = threading.Event()
+_session_activity_lock = threading.Lock()
+_cron_browser_key: Optional[str] = None
+
+
+def _python_engine_enabled() -> bool:
+    """Server-side browser automation is an explicit headless-deployment opt-in."""
+    return os.getenv("CINDY_ENGINE", "extension").strip().lower() == "python"
+
+
+def _extension_relay_active() -> bool:
+    """Ask the local Node relay whether Chrome is its active LinkedIn client."""
+    node_url = os.environ.get("NODE_BACKEND_URL", "http://localhost:3005").rstrip("/")
+    try:
+        response = requests.get(
+            f"{node_url}/api/cindy/inbox/cron",
+            headers={"ngrok-skip-browser-warning": "true"},
+            timeout=2,
+        )
+        return response.ok and bool(response.json().get("relayActive"))
+    except Exception:
+        return False
+
+
+def run_serialized_session_activity(callback):
+    """Run browser work one-at-a-time for the active LinkedIn session."""
+    with _session_activity_lock:
+        return callback()
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 
@@ -162,12 +273,29 @@ def _get_supabase():
         return _supabase_client
 
 
+class _SingleResult:
+    """Uniform result for "zero or one row" queries."""
+    __slots__ = ("data",)
+
+    def __init__(self, data):
+        self.data = data
+
+
+def _single(resp) -> _SingleResult:
+    # supabase-py 2.x returns None (not a response) from maybe_single() when no
+    # row matches, so `.data` crashed: escalations for new prospects were never
+    # stored, the first reply's conversation log failed and follow-ups without a
+    # custom template aborted. Use .limit(1) + this wrapper instead.
+    rows = getattr(resp, "data", None) or []
+    return _SingleResult(rows[0] if rows else None)
+
+
 def _get_cindy_bot_id() -> str:
     global _cindy_bot_id
     if _cindy_bot_id is not None:
         return _cindy_bot_id
     sb = _get_supabase()
-    result = sb.from_("bots").select("id").eq("name", "cindy").maybe_single().execute()
+    result = _single(sb.from_("bots").select("id").eq("name", "cindy").limit(1).execute())
     if not result.data:
         raise RuntimeError("[cindy][supabase] Bot 'cindy' not found in bots table")
     _cindy_bot_id = result.data["id"]
@@ -213,41 +341,53 @@ def extract_jsession_id(raw: str) -> str:
             name, value = part.split("=", 1)
             if name.strip() == "JSESSIONID":
                 val = value.strip().strip('"')
-                print(f"[cindy][cookies] JSESSIONID found: {val[:30]}...", file=sys.stderr, flush=True)
+                print("[cindy][cookies] JSESSIONID present", file=sys.stderr, flush=True)
                 return val
     print("[cindy][cookies] WARNING: JSESSIONID not found in cookie string", file=sys.stderr, flush=True)
     return ""
 
 
-def _get_cookies_from_db() -> Optional[str]:
-    """Fetch raw LinkedIn cookies from bot_sessions (Supabase)."""
+def _get_session_from_db() -> tuple[Optional[str], Optional[dict]]:
+    """Load session cookies and a stable browser fingerprint."""
     try:
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
         # Newest active row — maybe_single() raises when duplicate rows exist
-        result = sb.from_("bot_sessions").select("extra_data, raw_cookies").eq("bot_id", bot_id).eq("session_type", "li_session").eq("status", "active").order("saved_at", desc=True).limit(1).execute()
+        result = sb.from_("bot_sessions").select("id, extra_data, raw_cookies").eq("bot_id", bot_id).eq("session_type", "li_session").eq("status", "active").order("saved_at", desc=True).limit(1).execute()
         row = result.data[0] if result.data else None
         if row:
             extra = row.get("extra_data") or {}
             raw = extra.get("rawCookies") or row.get("raw_cookies")
             if raw:
-                print(f"[cindy][cookies] Loaded cookies from DB (len={len(raw)})", file=sys.stderr, flush=True)
-                return raw
+                fingerprint = normalise_fingerprint(extra.get("fingerprint"), _extract_li_at(raw))
+                if not extra.get("fingerprint") and row.get("id"):
+                    sb.from_("bot_sessions").update({"extra_data": {**extra, "fingerprint": fingerprint}}).eq("id", row["id"]).execute()
+                return raw, fingerprint
         print("[cindy][cookies] No active li_session found in bot_sessions (or cookies missing)", file=sys.stderr, flush=True)
     except Exception as e:
         print(f"[cindy][cookies] DB fetch error: {e}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
-    return None
+    return None, None
 
 
-async def _save_cookies_to_db(browser_context) -> None:
-    """
-    Read the current cookies from the Playwright browser context and write them
-    back to cindy_config as rawCookies.
+def _get_cookies_from_db() -> Optional[str]:
+    """Fetch stored cookies without rotating or re-saving browser cookies."""
+    raw, _fingerprint = _get_session_from_db()
+    return raw
 
-    This is the key to keeping sessions alive across cron ticks: LinkedIn
-    refreshes its session cookies via Set-Cookie on every request.  If we don't
-    persist those updates, the next tick starts with stale cookies.
-    """
+
+def get_session_fingerprint(raw_cookies: str) -> dict:
+    """Return the active session fingerprint or a deterministic fallback."""
+    raw, fingerprint = _get_session_from_db()
+    if raw and fingerprint and _extract_li_at(raw) == _extract_li_at(raw_cookies):
+        return fingerprint
+    return normalise_fingerprint(None, _extract_li_at(raw_cookies))
+
+
+async def _save_cookies_to_db(browser_context, expected_li_at: str = "") -> None:
+    """Intentionally never persist a browser cookie jar back into the session."""
+    return
+
+    # Kept below temporarily for source-history context; unreachable by design.
     try:
         cookies = await browser_context.cookies()
         parts = []
@@ -270,16 +410,29 @@ async def _save_cookies_to_db(browser_context) -> None:
             return
 
         raw_cookies = "; ".join(parts)
+        if not _extract_li_at(raw_cookies):
+            print("[cindy][cookies] Browser context lost li_at — not saving", file=sys.stderr, flush=True)
+            return
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
         # Merge into existing extra_data so other fields (name, etc.) are preserved
-        existing = sb.from_("bot_sessions").select("extra_data").eq("bot_id", bot_id).eq("session_type", "li_session").order("saved_at", desc=True).limit(1).execute()
+        existing = sb.from_("bot_sessions").select("extra_data, raw_cookies, status").eq("bot_id", bot_id).eq("session_type", "li_session").order("saved_at", desc=True).limit(1).execute()
         existing_row = existing.data[0] if existing.data else {}
         extra = (existing_row.get("extra_data") or {})
+
+        # Never overwrite a session that changed while this tick was running.
+        # Without this guard a tick that started before the user pressed
+        # "Replace in DB" wrote the OLD cookies back a minute later, so the
+        # replacement looked like it had failed.
+        stored_raw = extra.get("rawCookies") or existing_row.get("raw_cookies") or ""
+        if expected_li_at and _extract_li_at(stored_raw) != expected_li_at:
+            print("[cindy][cookies] Session was replaced during this tick — keeping the new one", file=sys.stderr, flush=True)
+            return
+        if existing_row and existing_row.get("status") != "active":
+            print("[cindy][cookies] Stored session is not active — not resurrecting it", file=sys.stderr, flush=True)
+            return
         extra["rawCookies"] = raw_cookies
-        sb.from_("bot_sessions").update(
-            {"extra_data": extra, "raw_cookies": raw_cookies, "status": "active", "saved_at": datetime.now(timezone.utc).isoformat()},
-        ).eq("bot_id", bot_id).eq("session_type", "li_session").execute()
+        pass
         print(f"[cindy][cookies] Saved {len(parts)} refreshed cookies back to DB ✓", file=sys.stderr, flush=True)
     except Exception as e:
         print(f"[cindy][cookies] Failed to save updated cookies: {e}", file=sys.stderr, flush=True)
@@ -287,60 +440,32 @@ async def _save_cookies_to_db(browser_context) -> None:
 
 # ─── LinkedIn header builders ─────────────────────────────────────────────────
 
-def _build_li_track() -> str:
-    vp = random.choice(_VIEWPORT_PROFILES)
-    ver = random.choice(_LI_CLIENT_VERSIONS)
-    return json.dumps({
-        "clientVersion": ver, "mpVersion": ver, "osName": "web",
-        "timezoneOffset": 5, "timezone": "Asia/Karachi",
-        "deviceFormFactor": "DESKTOP", "mpName": "voyager-web",
-        "displayDensity": vp["d"], "displayWidth": vp["w"], "displayHeight": vp["h"],
-    })
-
-
-def _chrome_ver(ua: str) -> str:
-    m = re.search(r"Chrome/(\d+)", ua)
-    return m.group(1) if m else "124"
-
-
-def _build_inbox_headers(csrf_token: str, ua: str) -> dict:
-    cv = _chrome_ver(ua)
+def _build_inbox_headers(csrf_token: str, fingerprint: dict) -> dict:
     return {
         "csrf-token": csrf_token,
         "Accept": "application/graphql",
         "x-restli-protocol-version": "2.0.0",
         "x-li-lang": "en_US",
-        "x-li-track": _build_li_track(),
+        "x-li-track": li_track(fingerprint),
         "Referer": "https://www.linkedin.com/messaging/",
         "sec-fetch-mode": "cors",
         "sec-fetch-site": "same-origin",
         "sec-fetch-dest": "empty",
-        "sec-ch-ua": f'"Chromium";v="{cv}", "Google Chrome";v="{cv}", "Not-A.Brand";v="99"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-        "Accept-Language": "en-US,en;q=0.9",
-        "User-Agent": ua,
     }
 
 
-def _build_send_headers(csrf_token: str, ua: str) -> dict:
-    cv = _chrome_ver(ua)
+def _build_send_headers(csrf_token: str, fingerprint: dict) -> dict:
     return {
         "csrf-token": csrf_token,
         "Content-Type": "text/plain;charset=UTF-8",
         "Accept": "application/json",
         "x-restli-protocol-version": "2.0.0",
         "x-li-lang": "en_US",
-        "x-li-track": _build_li_track(),
+        "x-li-track": li_track(fingerprint),
         "Referer": "https://www.linkedin.com/messaging/",
         "sec-fetch-mode": "cors",
         "sec-fetch-site": "same-origin",
         "sec-fetch-dest": "empty",
-        "sec-ch-ua": f'"Chromium";v="{cv}", "Google Chrome";v="{cv}", "Not-A.Brand";v="99"',
-        "sec-ch-ua-platform": '"Windows"',
-        "sec-ch-ua-mobile": "?0",
-        "Accept-Language": "en-US,en;q=0.9",
-        "User-Agent": ua,
         "x-li-sync": "=true",
         "origin": "https://www.linkedin.com",
     }
@@ -510,7 +635,7 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
         now_iso = datetime.now(timezone.utc).isoformat()
 
         # ── Upsert conversation row (may not exist yet when escalation fires) ──
-        conv_result = sb.from_("conversations").select("id").eq("bot_id", bot_id).eq("external_conversation_id", conversation_id).maybe_single().execute()
+        conv_result = _single(sb.from_("conversations").select("id").eq("bot_id", bot_id).eq("external_conversation_id", conversation_id).limit(1).execute())
         if conv_result.data:
             conv_uuid = conv_result.data["id"]
         else:
@@ -584,7 +709,7 @@ def _load_persisted_processed_ids() -> None:
     try:
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
-        result = sb.from_("processed_messages").select("external_msg_id").eq("bot_id", bot_id).limit(500).execute()
+        result = sb.from_("processed_messages").select("external_msg_id").eq("bot_id", bot_id).order("created_at", desc=True).limit(2000).execute()
         loaded = 0
         for d in (result.data or []):
             if d.get("external_msg_id"):
@@ -634,7 +759,7 @@ def _message_matches_follow_up_rule(message_text: str) -> bool:
         rules = result.data or []
         lower = message_text.lower()
         matched = any(r.get("value", "").lower() in lower for r in rules)
-        print(f"[cindy][followup] Rule match for '{message_text[:40]}': {matched} ({len(rules)} rules)", file=sys.stderr, flush=True)
+        print(f"[cindy][followup] Rule match: {matched} ({len(rules)} rules, messageLength={len(message_text)})", file=sys.stderr, flush=True)
         return matched
     except Exception as e:
         print(f"[cindy][followup] rule match error: {e}", file=sys.stderr)
@@ -669,8 +794,15 @@ def _register_follow_up(
             return False
 
         now = datetime.now(timezone.utc).isoformat()
+        first_wait_hours = FOLLOWUP_HOURS[0]
+        try:
+            first_tmpl = _single(sb.from_("follow_up_templates").select("delay_in_hours").eq("bot_id", bot_id).eq("follow_up_number", 1).limit(1).execute())
+            if first_tmpl.data and first_tmpl.data.get("delay_in_hours") is not None:
+                first_wait_hours = float(first_tmpl.data["delay_in_hours"])
+        except Exception:
+            pass
         next_scheduled = datetime.fromtimestamp(
-            time.time() + FOLLOWUP_HOURS[0] * 3600, tz=timezone.utc
+            time.time() + first_wait_hours * 3600, tz=timezone.utc
         ).isoformat()
         msg_id = f"msg_{int(time.time() * 1000)}"
 
@@ -698,7 +830,7 @@ def _register_follow_up(
         return False
 
 
-async def _process_follow_ups(page, csrf_token: str, ua: str) -> None:
+async def _process_follow_ups(page, csrf_token: str, fingerprint: dict) -> None:
     """Check for due follow-ups and send them via the Playwright page."""
     try:
         sb = _get_supabase()
@@ -722,7 +854,7 @@ async def _process_follow_ups(page, csrf_token: str, ua: str) -> None:
                 sb.from_("follow_up_records").update({"status": "completed", "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", record["id"]).execute()
                 continue
 
-            tmpl = sb.from_("follow_up_templates").select("message_text").eq("bot_id", bot_id).eq("follow_up_number", follow_up_number).maybe_single().execute()
+            tmpl = _single(sb.from_("follow_up_templates").select("message_text").eq("bot_id", bot_id).eq("follow_up_number", follow_up_number).limit(1).execute())
             template_text = (tmpl.data["message_text"] if tmpl.data else None) or DEFAULT_FOLLOWUP_TEMPLATES.get(follow_up_number, "Hi {{user_name}}, just following up!")
 
             original_sent_at = record.get("original_message_sent_at", now)
@@ -740,16 +872,27 @@ async def _process_follow_ups(page, csrf_token: str, ua: str) -> None:
                 "days_waiting": str(days_waiting),
             })
 
-            sent = await _send_linkedin_message(page, csrf_token, ua, record["user_id"], message_text)
+            sent = await _send_linkedin_message(page, csrf_token, fingerprint, record["user_id"], message_text)
 
             now_iso = datetime.now(timezone.utc).isoformat()
             new_sent = record.get("follow_ups_sent", 0) + 1
             is_last = new_sent >= 5
             next_idx = min(new_sent, len(FOLLOWUP_HOURS) - 1)
+            # Respect the delay configured for the next template in the UI
+            # (follow_up_templates.delay_in_hours) — same rule as the Node
+            # service; previously the Python cron always used the defaults.
+            next_wait_hours = FOLLOWUP_HOURS[next_idx]
+            if not is_last:
+                try:
+                    nxt = _single(sb.from_("follow_up_templates").select("delay_in_hours").eq("bot_id", bot_id).eq("follow_up_number", new_sent + 1).limit(1).execute())
+                    if nxt.data and nxt.data.get("delay_in_hours") is not None:
+                        next_wait_hours = float(nxt.data["delay_in_hours"])
+                except Exception:
+                    pass
             next_scheduled = (
                 None if is_last
                 else datetime.fromtimestamp(
-                    time.time() + FOLLOWUP_HOURS[next_idx] * 3600, tz=timezone.utc
+                    time.time() + next_wait_hours * 3600, tz=timezone.utc
                 ).isoformat()
             )
 
@@ -778,10 +921,19 @@ async def _process_follow_ups(page, csrf_token: str, ua: str) -> None:
 
 # ─── LinkedIn message sender (runs inside Playwright browser context) ─────────
 
-async def _send_linkedin_message(page, csrf_token: str, ua: str, conversation_urn: str, reply_text: str) -> bool:
+async def _send_linkedin_message(page, csrf_token: str, fingerprint: dict, conversation_urn: str, reply_text: str, viewer_urn: Optional[str] = None) -> bool:
     """Send a LinkedIn message using browser-side fetch() via page.evaluate()."""
-    raw_thread_id = conversation_urn.replace("urn:li:messagingThread:", "")
-    full_conversation_urn = f"urn:li:msg_conversation:({MY_PROFILE_URN},{raw_thread_id})"
+    viewer_urn = viewer_urn or _state.get("viewer_urn")
+    if not viewer_urn:
+        viewer_urn = await _resolve_viewer_urn(page, csrf_token, fingerprint)
+    if not viewer_urn:
+        print("[cindy][send] Cannot send — authenticated LinkedIn account could not be resolved", file=sys.stderr, flush=True)
+        return False
+    if conversation_urn.startswith("urn:li:msg_conversation:"):
+        full_conversation_urn = conversation_urn
+    else:
+        raw_thread_id = conversation_urn.replace("urn:li:messagingThread:", "")
+        full_conversation_urn = f"urn:li:msg_conversation:({viewer_urn},{raw_thread_id})"
 
     send_body = json.dumps({
         "message": {
@@ -790,20 +942,22 @@ async def _send_linkedin_message(page, csrf_token: str, ua: str, conversation_ur
             "conversationUrn": full_conversation_urn,
             "originToken": str(uuid.uuid4()),
         },
-        "mailboxUrn": MY_PROFILE_URN,
+        "mailboxUrn": viewer_urn,
         "trackingId": uuid.uuid4().hex[:16],
         "dedupeByClientGeneratedToken": False,
     })
 
-    headers = _build_send_headers(csrf_token, ua)
+    headers = _build_send_headers(csrf_token, fingerprint)
     print(f"[cindy][send] Sending to {conversation_urn[:50]}...", file=sys.stderr, flush=True)
-    print(f"[cindy][send] Reply text ({len(reply_text)} chars): {reply_text[:60]}...", file=sys.stderr, flush=True)
+    # Never log message text; audits record only endpoint metadata.
+    print(f"[cindy][send] Reply text length: {len(reply_text)} chars", file=sys.stderr, flush=True)
 
-    result = await page.evaluate(_BROWSER_FETCH_JS, {
+    result = await _page_fetch(page, {
         "url": LINKEDIN_SEND_URL,
         "method": "POST",
         "headers": headers,
         "body": send_body,
+        "auditCaller": "send",
     })
 
     print(
@@ -823,6 +977,98 @@ async def _send_linkedin_message(page, csrf_token: str, ua: str, conversation_ur
     return bool(result.get("ok"))
 
 
+async def _page_fetch(page, params: dict) -> dict:
+    """Run _BROWSER_FETCH_JS, surviving a page that is still navigating.
+
+    When the warm-up navigation times out (slow network, or LinkedIn bouncing a
+    dead session between redirects) the page keeps navigating, and evaluate()
+    failed with "Execution context was destroyed" — every tick ended with a
+    generic error instead of a useful result.
+    """
+    last_err = None
+    method = str(params.get("method") or "GET").upper()
+    url = str(params.get("url") or "")
+    caller = str(params.get("auditCaller") or "page-fetch")
+    for attempt in range(3):
+        try:
+            result = await page.evaluate(_BROWSER_FETCH_JS, params)
+            audit_linkedin_request(
+                "python-cron", caller, method, url, result.get("status"),
+                li_at_hash=_state.get("audit_li_at_hash"),
+                auth_redirect=bool(result.get("isAuthRedirect")),
+            )
+            return result
+        except Exception as e:  # playwright Error
+            msg = str(e)
+            if "Execution context was destroyed" not in msg and "navigation" not in msg.lower():
+                audit_linkedin_request("python-cron", caller, method, url, 0, li_at_hash=_state.get("audit_li_at_hash"))
+                raise
+            last_err = e
+            print(f"[cindy][fetch] Page navigating — retry {attempt + 1}/3", file=sys.stderr, flush=True)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+    audit_linkedin_request("python-cron", caller, method, url, 0, li_at_hash=_state.get("audit_li_at_hash"))
+    return {"error": f"page kept navigating: {str(last_err)[:120]}", "status": 0, "ok": False, "text": "", "finalUrl": ""}
+
+
+async def _context_has_session(context) -> bool:
+    """LinkedIn deletes li_at (Set-Cookie li_at=delete me) when a session is dead."""
+    try:
+        cookies = await context.cookies("https://www.linkedin.com/")
+    except Exception:
+        return True  # cannot tell — let the API calls decide
+    return any(c.get("name") == "li_at" and c.get("value") and c.get("value") != "delete me" for c in cookies)
+
+
+def _suspend_session(raw_cookies: str) -> None:
+    _state["session_suspended"] = True
+    failed_li_at = _extract_li_at(raw_cookies) or None
+    _state["suspended_li_at"] = failed_li_at
+
+    # Mark the stored session expired too. Otherwise Node sees an "active"
+    # session and auto-resolves the alert we just created, so the UI never
+    # showed "session expired". Only expire it if it is still the same dead
+    # session — never a replacement saved in the meantime.
+    if not failed_li_at:
+        return
+    try:
+        sb = _get_supabase()
+        bot_id = _get_cindy_bot_id()
+        rows = sb.from_("bot_sessions").select("id, extra_data, raw_cookies").eq("bot_id", bot_id).eq("session_type", "li_session").eq("status", "active").execute().data or []
+        for row in rows:
+            stored = (row.get("extra_data") or {}).get("rawCookies") or row.get("raw_cookies") or ""
+            if _extract_li_at(stored) == failed_li_at:
+                sb.from_("bot_sessions").update({"status": "expired"}).eq("id", row["id"]).execute()
+                print("[cindy][session] Marked stored LinkedIn session as expired", file=sys.stderr, flush=True)
+        # Re-send so the frontend banner appears now that the DB agrees.
+        _notify_node("session-expired", "cindy", "LinkedIn")
+    except Exception as e:
+        print(f"[cindy][session] Could not mark session expired: {e}", file=sys.stderr, flush=True)
+
+
+async def _resolve_viewer_urn(page, csrf_token: str, fingerprint: dict) -> Optional[str]:
+    """Return the fsd_profile URN of the account the session belongs to."""
+    headers = _build_inbox_headers(csrf_token, fingerprint)
+    headers["Accept"] = "application/json"
+    result = await _page_fetch(page, {"url": LINKEDIN_VIEWER_URL, "method": "GET", "headers": headers, "auditCaller": "viewer"})
+    if result.get("isAuthRedirect") or result.get("status") == 401:
+        return None
+    if not result.get("ok"):
+        print(f"[cindy][viewer] /voyager/api/me returned {result.get('status')}", file=sys.stderr, flush=True)
+        return None
+    try:
+        urn = _profile_urn_from_viewer_payload(json.loads(result.get("text") or "{}"))
+    except json.JSONDecodeError:
+        urn = None
+    if urn:
+        _state["viewer_urn"] = urn
+        print(f"[cindy][viewer] Authenticated account resolved: {urn[:40]}...", file=sys.stderr, flush=True)
+    return urn
+
+
 # ─── Core cron tick (async) ────────────────────────────────────────────────────
 
 async def _cron_tick_async(force: bool = False) -> None:
@@ -838,22 +1084,36 @@ async def _cron_tick_async(force: bool = False) -> None:
     7. Process due follow-ups.
     """
 
+    if not _python_engine_enabled():
+        add_log("Python Cindy tick refused: Chrome extension relay is the active engine", "warning")
+        return
+    if _extension_relay_active():
+        _state["running"] = False
+        _stop_event.set()
+        add_log("Python Cindy tick stopped: Chrome extension relay is active", "warning")
+        return
+
     # ── 1. Session suspension check ─────────────────────────────────────────────
     if _state["session_suspended"]:
         raw = _get_cookies_from_db()
-        if raw:
+        failed_li_at = _state.get("suspended_li_at")
+        if raw and (not failed_li_at or _extract_li_at(raw) != failed_li_at):
             add_log("LinkedIn session restored — resuming Cindy bot", "success")
             _state["session_suspended"] = False
+            _state["suspended_li_at"] = None
+            _state["network_errors"] = 0
             _resolve_session_alert()
         else:
-            add_log("LinkedIn session still expired — waiting for renewal", "warning")
+            add_log("LinkedIn session still expired — waiting for renewal (use the extension's Replace in DB)", "warning")
             return
 
     # ── 2. Load cookies ──────────────────────────────────────────────────────────
-    raw_cookies = _get_cookies_from_db()
+    raw_cookies, fingerprint = _get_session_from_db()
     if not raw_cookies:
         add_log("No LinkedIn cookies available in DB", "error")
         return
+
+    _state["audit_li_at_hash"] = short_li_at_hash(raw_cookies)
 
     csrf_token = extract_jsession_id(raw_cookies)
     if not csrf_token:
@@ -883,12 +1143,18 @@ async def _cron_tick_async(force: bool = False) -> None:
     await asyncio.sleep(jitter)
 
     playwright_cookies = cookie_string_to_playwright(raw_cookies)
-    ua = random.choice(_CHROME_UAS)
-
     from linkedin_scraper.core.browser import BrowserManager
 
+    global _cron_browser_key
+    reuse_key = None
+    if threading.current_thread() is _cron_thread:
+        reuse_key = "cindy:" + hashlib.sha256(_extract_li_at(raw_cookies).encode("utf-8")).hexdigest()
+        if _cron_browser_key and _cron_browser_key != reuse_key:
+            await BrowserManager.close_reused(_cron_browser_key)
+        _cron_browser_key = reuse_key
+
     try:
-        async with BrowserManager(headless=True) as browser:
+        async with BrowserManager(headless=True, reuse_key=reuse_key, **browser_options(fingerprint)) as browser:
             print("[cindy][browser] Browser launched", file=sys.stderr, flush=True)
 
             # ── 3. Inject cookies ────────────────────────────────────────────────
@@ -899,15 +1165,21 @@ async def _cron_tick_async(force: bool = False) -> None:
             add_log("Warming up: navigating to LinkedIn messaging...", "info")
             warmup_ok = False
             try:
-                await browser.page.goto(WARMUP_URL, wait_until="domcontentloaded", timeout=30000)
+                warmup_response = await browser.page.goto(WARMUP_URL, wait_until="domcontentloaded", timeout=30000)
                 await asyncio.sleep(random.uniform(1.5, 3.0))
                 current_url = browser.page.url
+                audit_linkedin_request(
+                    "python-cron", "warmup", "GET", WARMUP_URL,
+                    warmup_response.status if warmup_response else None,
+                    li_at_hash=_state.get("audit_li_at_hash"),
+                    auth_redirect=any(x in current_url for x in ["/login", "/authwall", "/checkpoint", "/uas/"]),
+                )
                 print(f"[cindy][warmup] Landed on: {current_url}", file=sys.stderr, flush=True)
 
                 if any(x in current_url for x in ["/login", "/authwall", "/checkpoint", "/uas/"]):
                     add_log(f"Session expired — redirected to {current_url.split('linkedin.com')[-1][:40]}", "error")
                     _create_session_alert()
-                    _state["session_suspended"] = True
+                    _suspend_session(raw_cookies)
                     _state["network_errors"] = 0
                     return
 
@@ -921,23 +1193,40 @@ async def _cron_tick_async(force: bool = False) -> None:
                 if "err_too_many_redirects" in wu_str or ("redirect" in wu_str and "authentication" not in wu_str):
                     add_log("Redirect loop on warm-up — treating as session expired", "error")
                     _create_session_alert()
-                    _state["session_suspended"] = True
+                    _suspend_session(raw_cookies)
                     return
 
                 # Non-fatal warmup issue — proceed and let the API call confirm
                 add_log(f"Warm-up warning (proceeding): {str(wu_e)[:80]}", "warning")
 
+            # A dead session gets li_at deleted by LinkedIn during the warm-up
+            # (often while redirecting in a loop, so goto() just times out).
+            if not await _context_has_session(browser.context):
+                audit_linkedin_request("python-cron", "session-check", "GET", WARMUP_URL, 401, li_at_hash=_state.get("audit_li_at_hash"), li_at_deleted=True)
+                add_log("LinkedIn removed the session cookie (li_at) — session expired, suspending. Refresh it with the extension (Replace in DB).", "error")
+                _create_session_alert()
+                _suspend_session(raw_cookies)
+                return
+
             if not warmup_ok:
                 add_log("Warm-up inconclusive — proceeding with inbox fetch", "warning")
 
-            # ── 5. Fetch inbox via browser-side fetch() ──────────────────────────
-            inbox_headers = _build_inbox_headers(csrf_token, ua)
+            # ── 5. Resolve the logged-in account, then fetch its inbox ───────────
+            viewer_urn = await _resolve_viewer_urn(browser.page, csrf_token, fingerprint)
+            if not viewer_urn:
+                add_log("Could not determine which LinkedIn account this session belongs to — session may be expired", "error")
+                _create_session_alert()
+                _suspend_session(raw_cookies)
+                return
+
+            inbox_headers = _build_inbox_headers(csrf_token, fingerprint)
             print(f"[cindy][inbox] Calling LinkedIn Voyager inbox API...", file=sys.stderr, flush=True)
 
-            inbox_result = await browser.page.evaluate(_BROWSER_FETCH_JS, {
-                "url": LINKEDIN_INBOX_URL,
+            inbox_result = await _page_fetch(browser.page, {
+                "url": _build_inbox_url(viewer_urn),
                 "method": "GET",
                 "headers": inbox_headers,
+                "auditCaller": "inbox-get",
             })
 
             print(
@@ -955,14 +1244,14 @@ async def _cron_tick_async(force: bool = False) -> None:
                 if err_count >= 5:
                     add_log("5 consecutive network failures — suspending cron", "error")
                     _create_session_alert()
-                    _state["session_suspended"] = True
+                    _suspend_session(raw_cookies)
                     _state["network_errors"] = 0
                 return
 
             if inbox_result.get("isAuthRedirect"):
                 add_log("LinkedIn redirected to auth page — session expired, suspending", "error")
                 _create_session_alert()
-                _state["session_suspended"] = True
+                _suspend_session(raw_cookies)
                 _state["network_errors"] = 0
                 return
 
@@ -971,18 +1260,18 @@ async def _cron_tick_async(force: bool = False) -> None:
                 if status_code == 401:
                     add_log("LinkedIn cookies expired (401) — suspending cron", "error")
                     _create_session_alert()
-                    _state["session_suspended"] = True
+                    _suspend_session(raw_cookies)
                 elif status_code == 403:
                     add_log("LinkedIn blocked request (403) — suspending cron", "error")
                     _create_session_alert()
-                    _state["session_suspended"] = True
+                    _suspend_session(raw_cookies)
                 elif status_code == 0:
                     _state["network_errors"] = _state.get("network_errors", 0) + 1
                     add_log(f"No response from LinkedIn API — network error {_state['network_errors']}/5", "warning")
                     if _state["network_errors"] >= 5:
                         add_log("5 consecutive network failures — suspending cron", "error")
                         _create_session_alert()
-                        _state["session_suspended"] = True
+                        _suspend_session(raw_cookies)
                         _state["network_errors"] = 0
                 else:
                     add_log(f"LinkedIn API error: {status_code}", "error")
@@ -992,13 +1281,13 @@ async def _cron_tick_async(force: bool = False) -> None:
 
             # ── Parse inbox JSON ─────────────────────────────────────────────────
             raw_body = inbox_result.get("text", "{}")
-            print(f"[cindy][inbox] Raw body (first 300): {raw_body[:300]}", file=sys.stderr, flush=True)
+            print(f"[cindy][inbox] Received inbox response ({len(raw_body)} bytes)", file=sys.stderr, flush=True)
 
             try:
                 data = json.loads(raw_body)
             except json.JSONDecodeError as je:
                 add_log(f"Failed to parse inbox JSON: {je}", "error")
-                print(f"[cindy][inbox] JSON parse error. Raw (500): {raw_body[:500]}", file=sys.stderr, flush=True)
+                print(f"[cindy][inbox] JSON parse error ({je.msg}); payload omitted", file=sys.stderr, flush=True)
                 return
 
             elements = (
@@ -1010,7 +1299,7 @@ async def _cron_tick_async(force: bool = False) -> None:
 
             if not elements:
                 add_log("No conversations returned", "info")
-                await _process_follow_ups(browser.page, csrf_token, ua)
+                await _process_follow_ups(browser.page, csrf_token, fingerprint)
                 return
 
             openai_key = os.environ.get("OPENAI_API_KEY", "")
@@ -1027,8 +1316,11 @@ async def _cron_tick_async(force: bool = False) -> None:
                     add_log("Cron stopped mid-execution", "warning")
                     return
 
-                unread_count = conv.get("unreadCount", 0)
+                unread_count = conv.get("unreadCount") or 0
                 is_read = conv.get("read") is True
+                # Unread when LinkedIn says read == False OR the counter is > 0
+                # (manually "marked unread" threads have unreadCount 0).
+                is_unread = conv.get("read") is False or unread_count > 0
                 conv_urn_short = str(conv.get("backendUrn", ""))[:50]
                 print(
                     f"[cindy][tick] Conv {conv_idx+1}/{len(elements)}: unreadCount={unread_count}, "
@@ -1036,7 +1328,7 @@ async def _cron_tick_async(force: bool = False) -> None:
                     file=sys.stderr, flush=True,
                 )
 
-                if not unread_count or is_read:
+                if not is_unread:
                     print(f"[cindy][tick] ↳ SKIP: unreadCount={unread_count}, read={is_read}", file=sys.stderr, flush=True)
                     continue
 
@@ -1045,34 +1337,35 @@ async def _cron_tick_async(force: bool = False) -> None:
                 print(f"[cindy][tick] Between-conv pause: {pause:.1f}s", file=sys.stderr, flush=True)
                 await asyncio.sleep(pause)
 
-                messages = conv.get("messages", {}).get("elements", [])
+                messages = sorted(
+                    conv.get("messages", {}).get("elements", []) or [],
+                    key=lambda m: m.get("deliveredAt") or 0,
+                    reverse=True,
+                )
                 if not messages:
                     continue
                 latest = messages[0]
 
                 # Find the latest message from the prospect among all elements
                 # (Sometimes the latest message [0] is from us if we replied but didn't mark as read)
-                prospect_messages = [
-                    m for m in messages
-                    if (m.get("actor", {}).get("hostIdentityUrn") or m.get("sender", {}).get("hostIdentityUrn")) != MY_PROFILE_URN
-                ]
+                prospect_messages = [m for m in messages if not _is_own_message(m, viewer_urn)]
                 if not prospect_messages:
                     print(f"[cindy][tick] ↳ SKIP: no recent messages found from the prospect", file=sys.stderr, flush=True)
                     continue
 
                 # Use the latest prospect message for analysis
                 latest_prospect_msg = prospect_messages[0]
-                latest_from_prospect = (latest_prospect_msg.get("actor", {}).get("hostIdentityUrn") or latest_prospect_msg.get("sender", {}).get("hostIdentityUrn"))
-                latest_is_us = (latest.get("actor", {}).get("hostIdentityUrn") or latest.get("sender", {}).get("hostIdentityUrn")) == MY_PROFILE_URN
-
-                if latest_is_us:
-                    print(f"[cindy][tick] ↳ INFO: Latest message overall is from us, but there are unread messages from prospect. Processing...", file=sys.stderr, flush=True)
+                latest_from_prospect = _sender_urn(latest_prospect_msg)
+                if _is_own_message(latest, viewer_urn):
+                    # We already answered the newest prospect message.
+                    print("[cindy][tick] ↳ SKIP: latest message is ours (already replied)", file=sys.stderr, flush=True)
+                    continue
 
                 message_text = (latest_prospect_msg.get("body", {}).get("text") or "").strip()
                 msg_id = latest_prospect_msg.get("backendUrn") or str(latest_prospect_msg.get("deliveredAt") or "")
                 sender_urn = latest_from_prospect
 
-                print(f"[cindy][tick] ↳ Processing prospect message: {message_text[:80]!r}", file=sys.stderr, flush=True)
+                print(f"[cindy][tick] Processing prospect message (length={len(message_text)})", file=sys.stderr, flush=True)
                 if not message_text:
                     print(f"[cindy][tick] ↳ SKIP: empty message text from prospect", file=sys.stderr, flush=True)
                     continue
@@ -1089,9 +1382,12 @@ async def _cron_tick_async(force: bool = False) -> None:
                 sender_first = member.get("firstName", {}).get("text") or "there"
                 sender_last = member.get("lastName", {}).get("text") or ""
                 sender_name = f"{sender_first} {sender_last}".strip()
-                conversation_urn = conv.get("backendUrn", "")
+                if _is_system_or_promo(conv, latest_prospect_msg, sender_name):
+                    print("[cindy][tick] Skipping LinkedIn system, sponsored, or organization thread", file=sys.stderr, flush=True)
+                    continue
+                conversation_urn = conv.get("backendUrn") or conv.get("entityUrn") or ""
 
-                add_log(f'New message from {sender_name}: "{message_text[:60]}..."', "info")
+                add_log(f"New message from {sender_name} (length={len(message_text)})", "info")
                 print(f"[cindy][tick] conversationUrn: {conversation_urn[:60]}", file=sys.stderr, flush=True)
 
                 if conversation_urn in _state["processing_convs"]:
@@ -1110,12 +1406,7 @@ async def _cron_tick_async(force: bool = False) -> None:
                         m_text = (m.get("body", {}).get("text") or "").strip()
                         if not m_text:
                             continue
-                        m_sender = (
-                            m.get("actor", {}).get("hostIdentityUrn")
-                            or m.get("sender", {}).get("hostIdentityUrn")
-                            or ""
-                        )
-                        role = "assistant" if m_sender == MY_PROFILE_URN else "user"
+                        role = "assistant" if _is_own_message(m, viewer_urn) else "user"
                         chat_history.append({"role": role, "content": m_text})
 
                     print(f"[cindy][tick] Chat history: {len(chat_history)} messages", file=sys.stderr, flush=True)
@@ -1136,23 +1427,19 @@ async def _cron_tick_async(force: bool = False) -> None:
                     print(f"[cindy][tick] Composing pause: {compose_pause:.1f}s", file=sys.stderr, flush=True)
                     await asyncio.sleep(compose_pause)
 
-                    sent = await _send_linkedin_message(browser.page, csrf_token, ua, conversation_urn, reply_text)
+                    sent = await _send_linkedin_message(browser.page, csrf_token, fingerprint, conversation_urn, reply_text, viewer_urn)
 
                     if sent:
                         _state["processed_message_ids"].add(msg_id)
                         _persist_processed_id(msg_id, conversation_urn)
                         new_messages += 1
-                        add_log(f'Replied to {sender_name}: "{reply_text[:50]}..."', "success")
+                        add_log(f"Replied to {sender_name} (length={len(reply_text)})", "success")
 
                         # Last 2 user messages for follow-up rule matching
                         last_two_user = [
                             m.get("body", {}).get("text", "").strip()
                             for m in messages
-                            if (
-                                m.get("actor", {}).get("hostIdentityUrn")
-                                or m.get("sender", {}).get("hostIdentityUrn")
-                                or ""
-                            ) != MY_PROFILE_URN
+                            if not _is_own_message(m, viewer_urn)
                             and (m.get("body", {}).get("text") or "").strip()
                         ][:2]
 
@@ -1164,7 +1451,7 @@ async def _cron_tick_async(force: bool = False) -> None:
                             bot_id = _get_cindy_bot_id()
                             now_iso = datetime.now(timezone.utc).isoformat()
                             # Get or create conversation row
-                            conv_row = sb.from_("conversations").select("id").eq("bot_id", bot_id).eq("external_conversation_id", conversation_urn).maybe_single().execute()
+                            conv_row = _single(sb.from_("conversations").select("id").eq("bot_id", bot_id).eq("external_conversation_id", conversation_urn).limit(1).execute())
                             if conv_row.data:
                                 conv_id = conv_row.data["id"]
                                 sb.from_("conversations").update({"last_activity": now_iso, "sender_name": sender_name}).eq("id", conv_id).execute()
@@ -1198,7 +1485,7 @@ async def _cron_tick_async(force: bool = False) -> None:
 
             # ── 7. Follow-ups ────────────────────────────────────────────────────
             try:
-                await _process_follow_ups(browser.page, csrf_token, ua)
+                await _process_follow_ups(browser.page, csrf_token, fingerprint)
             except Exception as fu_err:
                 print(f"[cindy][followup] Error: {fu_err}\n{traceback.format_exc()}", file=sys.stderr)
 
@@ -1206,8 +1493,6 @@ async def _cron_tick_async(force: bool = False) -> None:
             # LinkedIn updates session cookies on every request via Set-Cookie.
             # We save whatever the browser context has now so the next tick
             # starts with fresh, non-expired cookies — same as Scraper does.
-            await _save_cookies_to_db(browser.context)
-
             add_log(f"Tick complete. New replies: {new_messages}", "info")
 
     except Exception as tick_err:
@@ -1228,7 +1513,7 @@ def _cron_tick_sync(force: bool = False) -> None:
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
     try:
-        asyncio.run(_cron_tick_async(force=force))
+        run_serialized_session_activity(lambda: asyncio.run(_cron_tick_async(force=force)))
     except Exception as e:
         add_log(f"Cron tick fatal error: {str(e)[:100]}", "error")
         print(f"[cindy][tick] Fatal:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
@@ -1241,7 +1526,7 @@ def _save_cron_state(running: bool, interval_seconds: int) -> None:
     try:
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
-        current = sb.from_("bot_settings").select("data").eq("bot_id", bot_id).maybe_single().execute()
+        current = _single(sb.from_("bot_settings").select("data").eq("bot_id", bot_id).limit(1).execute())
         existing_data = (current.data or {}).get("data") or {}
         merged = {
             **existing_data,
@@ -1266,20 +1551,49 @@ def _load_cron_state() -> tuple:
     try:
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
-        result = sb.from_("bot_settings").select("data").eq("bot_id", bot_id).maybe_single().execute()
+        result = _single(sb.from_("bot_settings").select("data").eq("bot_id", bot_id).limit(1).execute())
         if result.data:
             cron = (result.data.get("data") or {}).get("cindy_cron") or {}
             if cron:
-                return bool(cron.get("running", False)), int(cron.get("intervalSeconds", 60))
+                return bool(cron.get("running", False)), max(300, int(cron.get("intervalSeconds", 300)))
     except Exception as e:
         print(f"[cindy][cron-state] Failed to load state: {e}", file=sys.stderr, flush=True)
-    return False, 60
+    return False, 300
 
 
 # ─── Background cron thread ────────────────────────────────────────────────────
 
 # Stored so the runner can read it if interval changes (future-proofing)
-_cron_interval_seconds: int = 60
+_cron_interval_seconds: int = 300
+
+
+async def _cron_runner_async(interval_seconds: int) -> None:
+    """Keep one event loop and one Playwright context for the cron lifetime."""
+    global _cron_browser_key
+    tick_count = 0
+    try:
+        while not _stop_event.is_set() and _state["running"]:
+            tick_count += 1
+            await asyncio.to_thread(_session_activity_lock.acquire)
+            try:
+                await _cron_tick_async()
+            except Exception as exc:
+                add_log(f"Cron runner error (continuing): {str(exc)[:80]}", "error")
+            finally:
+                _session_activity_lock.release()
+
+            if _stop_event.is_set() or not _state["running"]:
+                break
+            wait_seconds = max(300, int(interval_seconds * random.uniform(0.8, 1.2)))
+            deadline = time.monotonic() + wait_seconds
+            while not _stop_event.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
+    finally:
+        if _cron_browser_key:
+            from linkedin_scraper.core.browser import BrowserManager
+            await BrowserManager.close_reused(_cron_browser_key)
+            _cron_browser_key = None
+        print(f"[cindy][cron] Runner exited after {tick_count} tick(s)", file=sys.stderr, flush=True)
 
 
 def _cron_runner(interval_seconds: int) -> None:
@@ -1288,6 +1602,9 @@ def _cron_runner(interval_seconds: int) -> None:
     Runs one tick, waits interval_seconds, repeats — until stop_event is set.
     Keeps running as long as _state["running"] is True.
     """
+    asyncio.run(_cron_runner_async(interval_seconds))
+    return
+
     tick_count = 0
     print(f"[cindy][cron] ─── Runner started (interval={interval_seconds}s) ───", file=sys.stderr, flush=True)
 
@@ -1310,7 +1627,8 @@ def _cron_runner(interval_seconds: int) -> None:
 
         print(f"[cindy][cron] ─── Tick #{tick_count} done — waiting {interval_seconds}s for next tick ───", file=sys.stderr, flush=True)
         # Wait for the interval OR a stop signal (whichever comes first)
-        was_stopped = _stop_event.wait(timeout=interval_seconds)
+        wait_seconds = max(300, int(interval_seconds * random.uniform(0.8, 1.2)))
+        was_stopped = _stop_event.wait(timeout=wait_seconds)
         if was_stopped:
             print("[cindy][cron] Stop event received during wait — exiting runner", file=sys.stderr, flush=True)
             break
@@ -1322,16 +1640,26 @@ def _cron_runner(interval_seconds: int) -> None:
 
 # ─── Public API ───────────────────────────────────────────────────────────────
 
-def start_cron(interval_seconds: int = 60) -> None:
-    """Start the Cindy inbox cron in a background daemon thread."""
+def start_cron(interval_seconds: int = 300) -> bool:
+    """Start the legacy Playwright cron only when explicitly opted in."""
     global _cron_thread, _cron_interval_seconds
+
+    if not _python_engine_enabled():
+        add_log("Python Cindy cron refused: the Chrome extension relay is the active engine", "warning")
+        print("[cindy][cron] Refusing Python cron; set CINDY_ENGINE=python only for isolated headless deployments", file=sys.stderr, flush=True)
+        return False
+    if _extension_relay_active():
+        add_log("Python Cindy cron refused: Chrome extension relay is active", "warning")
+        print("[cindy][cron] Refusing Python cron while the Chrome extension relay is active", file=sys.stderr, flush=True)
+        return False
 
     # If thread is still alive from a previous start, don't double-start
     if _cron_thread is not None and _cron_thread.is_alive():
         add_log(f"Cindy cron already running (thread alive, interval={interval_seconds}s)", "warning")
         print(f"[cindy][cron] start_cron called but thread {_cron_thread.name} is still alive — skipping", file=sys.stderr, flush=True)
-        return
+        return True
 
+    interval_seconds = max(300, int(interval_seconds))
     _cron_interval_seconds = interval_seconds
     _state["running"] = True
     _state["session_suspended"] = False
@@ -1353,6 +1681,7 @@ def start_cron(interval_seconds: int = 60) -> None:
 
     # Persist to DB so auto-resume works after server restart
     threading.Thread(target=_save_cron_state, args=(True, interval_seconds), daemon=True).start()
+    return True
 
 
 def stop_cron() -> None:
@@ -1374,6 +1703,9 @@ def auto_start_if_needed() -> None:
     If the DB says the cron was running before the server restarted, resume it
     automatically — same behaviour as other inbox bots that survive restarts.
     """
+    if not _python_engine_enabled():
+        print("[cindy][cron] Skipping auto-start; Chrome extension relay is the default engine", file=sys.stderr, flush=True)
+        return
     print("[cindy][cron] Checking DB for persisted cron state...", file=sys.stderr, flush=True)
     try:
         should_run, interval = _load_cron_state()
@@ -1388,6 +1720,12 @@ def auto_start_if_needed() -> None:
 
 def trigger_tick() -> None:
     """Manually trigger one cron tick in a background thread."""
+    if not _python_engine_enabled():
+        add_log("Manual Python tick refused: use the Chrome extension relay", "warning")
+        return
+    if _extension_relay_active():
+        add_log("Manual Python tick refused: Chrome extension relay is active", "warning")
+        return
     print("[cindy][cron] Manual tick triggered", file=sys.stderr, flush=True)
     t = threading.Thread(target=lambda: _cron_tick_sync(force=True), daemon=True, name="cindy-tick-manual")
     t.start()
@@ -1398,12 +1736,20 @@ async def send_follow_up_direct(conversation_urn: str, message_text: str, sender
     Send a single follow-up message via Playwright browser.
     Called from the API when Node.js dispatches a follow-up.
     """
+    if not _python_engine_enabled():
+        add_log("Python follow-up refused: Chrome extension relay is the active engine", "warning")
+        return False
+    if _extension_relay_active():
+        add_log("Python follow-up refused: Chrome extension relay is active", "warning")
+        return False
     print(f"[cindy][followup-direct] Sending to {sender_name} ({conversation_urn[:40]})", file=sys.stderr, flush=True)
 
-    raw_cookies = _get_cookies_from_db()
+    raw_cookies, fingerprint = _get_session_from_db()
     if not raw_cookies:
         add_log("No LinkedIn cookies for follow-up send", "error")
         return False
+
+    _state["audit_li_at_hash"] = short_li_at_hash(raw_cookies)
 
     csrf_token = extract_jsession_id(raw_cookies)
     if not csrf_token:
@@ -1411,31 +1757,39 @@ async def send_follow_up_direct(conversation_urn: str, message_text: str, sender
         return False
 
     playwright_cookies = cookie_string_to_playwright(raw_cookies)
-    ua = random.choice(_CHROME_UAS)
-
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
     from linkedin_scraper.core.browser import BrowserManager
 
+    await asyncio.to_thread(_session_activity_lock.acquire)
     try:
-        async with BrowserManager(headless=True) as browser:
+        async with BrowserManager(headless=True, **browser_options(fingerprint)) as browser:
             await browser.context.add_cookies(playwright_cookies)
             print(f"[cindy][followup-direct] Cookies loaded, warming up...", file=sys.stderr, flush=True)
             try:
-                await browser.page.goto(WARMUP_URL, wait_until="domcontentloaded", timeout=20000)
+                warmup_response = await browser.page.goto(WARMUP_URL, wait_until="domcontentloaded", timeout=20000)
                 await asyncio.sleep(random.uniform(1.0, 2.0))
                 current_url = browser.page.url
+                audit_linkedin_request(
+                    "python-cron", "followup-warmup", "GET", WARMUP_URL,
+                    warmup_response.status if warmup_response else None,
+                    li_at_hash=_state.get("audit_li_at_hash"),
+                    auth_redirect=any(x in current_url for x in ["/login", "/authwall", "/checkpoint"]),
+                )
                 print(f"[cindy][followup-direct] Warm-up URL: {current_url}", file=sys.stderr, flush=True)
                 if any(x in current_url for x in ["/login", "/authwall", "/checkpoint"]):
                     add_log("Session expired during follow-up send", "error")
                     return False
             except Exception as wu_e:
                 print(f"[cindy][followup-direct] Warm-up error (proceeding): {wu_e}", file=sys.stderr)
+            if not await _context_has_session(browser.context):
+                audit_linkedin_request("python-cron", "followup-session-check", "GET", WARMUP_URL, 401, li_at_hash=_state.get("audit_li_at_hash"), li_at_deleted=True)
+                add_log("Session expired during follow-up send (li_at removed by LinkedIn)", "error")
+                return False
 
-            sent = await _send_linkedin_message(browser.page, csrf_token, ua, conversation_urn, message_text)
-            # Always persist refreshed cookies even on standalone follow-up sends
-            await _save_cookies_to_db(browser.context)
+            viewer_urn = await _resolve_viewer_urn(browser.page, csrf_token, fingerprint)
+            sent = await _send_linkedin_message(browser.page, csrf_token, fingerprint, conversation_urn, message_text, viewer_urn)
             if sent:
                 add_log(f"Follow-up sent to {sender_name or conversation_urn[:30]}", "success")
             else:
@@ -1446,6 +1800,8 @@ async def send_follow_up_direct(conversation_urn: str, message_text: str, sender
         add_log(f"Follow-up send error: {str(e)[:100]}", "error")
         print(f"[cindy][followup-direct] Error:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         return False
+    finally:
+        _session_activity_lock.release()
 
 
 def get_status() -> dict:

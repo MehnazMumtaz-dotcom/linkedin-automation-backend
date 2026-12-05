@@ -1,7 +1,29 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { parseCookieString, extractJsessionId, getLinkedInCookies } from "../lib/linkedin";
+import { buildStableLinkedInHeaders, getSessionFingerprint } from "../lib/fingerprint";
+import { requireApiKey } from "../middleware/auth";
+import { readLinkedInAudit, writeLinkedInAudit, writeRedactedLinkedInAudit } from "../lib/linkedinAudit";
+import { isKnownFailedLinkedInSession } from "../lib/sessionState";
 
 const router = Router();
+
+function requireDevelopment(_req: Request, res: Response, next: NextFunction): void {
+  if (process.env.NODE_ENV === "production") {
+    res.status(404).json({ error: "Debug audit is available only in development." });
+    return;
+  }
+  next();
+}
+
+router.get("/linkedin-audit", requireApiKey, requireDevelopment, async (req: Request, res: Response): Promise<void> => {
+  const requested = Number(req.query.limit ?? 200);
+  res.json({ entries: await readLinkedInAudit(requested) });
+});
+
+router.post("/linkedin-audit", requireApiKey, requireDevelopment, async (req: Request, res: Response): Promise<void> => {
+  await writeRedactedLinkedInAudit(req.body ?? {});
+  res.status(202).json({ success: true });
+});
 
 function decodeHtmlEntities(str: string): string {
   return str
@@ -29,11 +51,27 @@ function extractCodeBlocks(html: string): string[] {
   return results;
 }
 
+async function debugLinkedInFetch(url: string, init: RequestInit, rawCookies: string): Promise<globalThis.Response> {
+  const response = await fetch(url, init);
+  const location = response.headers.get("location") || response.url || "";
+  const deleted = response.headers.getSetCookie?.().some((cookie) => /^li_at=/i.test(cookie.trim()) && /(delete me|max-age=0)/i.test(cookie)) ?? false;
+  void writeLinkedInAudit({ client: "node", caller: "profile", method: (init.method ?? "GET").toUpperCase(), url, status: response.status, liAtDeleted: deleted, authRedirect: /\/(login|authwall|checkpoint|challenge|platform-change|uas\/)/.test(location), rawCookies });
+  return response;
+}
+
 // GET /api/debug?name=vanityName
 router.get("/", async (req: Request, res: Response): Promise<void> => {
+  if (process.env.ALLOW_SERVER_LINKEDIN !== "true") {
+    res.status(403).json({ error: "Server-side LinkedIn debugging is disabled. Use the Chrome extension relay and /api/debug/linkedin-audit instead." });
+    return;
+  }
   const sessionCookie = await getLinkedInCookies(req);
   if (!sessionCookie) {
     res.status(401).json({ error: "No li_session cookie — please log in first" });
+    return;
+  }
+  if (isKnownFailedLinkedInSession(sessionCookie)) {
+    res.status(401).json({ error: "Reconnect LinkedIn before making another server request." });
     return;
   }
 
@@ -51,45 +89,29 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
     cookieParts.push(`${k}=${v}`);
   }
   const cookieHeader = cookieParts.join("; ");
+  const fingerprint = await getSessionFingerprint(sessionCookie);
 
-  const htmlHeaders: Record<string, string> = {
-    Cookie: cookieHeader,
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-    Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-    Referer: "https://www.linkedin.com/feed/",
-    "Sec-Fetch-Site": "same-origin",
-    "Sec-Fetch-Mode": "navigate",
-    "Upgrade-Insecure-Requests": "1",
-  };
-
-  const apiHeaders: Record<string, string> = {
-    Cookie: cookieHeader,
-    "csrf-token": csrf,
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-    Accept: "application/vnd.linkedin.normalized+json+2.1",
-    "Accept-Language": "en-US,en;q=0.9",
-    Referer: "https://www.linkedin.com/feed/",
-    "x-li-lang": "en_US",
-    "x-restli-protocol-version": "2.0.0",
-    "x-li-track": JSON.stringify({ clientVersion: "1.13.3893", osName: "web" }),
-  };
+  const htmlHeaders = buildStableLinkedInHeaders(
+    cookieHeader, csrf, fingerprint, "text/html,application/xhtml+xml,*/*;q=0.8", "https://www.linkedin.com/feed/", "navigate",
+  );
+  const apiHeaders = buildStableLinkedInHeaders(
+    cookieHeader, csrf, fingerprint, "application/vnd.linkedin.normalized+json+2.1", "https://www.linkedin.com/feed/",
+  );
 
   const results: Record<string, any> = {
     sessionInfo: {
       cookieKeys: Object.keys(cookies),
       hasLiAt: !!cookies["li_at"],
       hasJsessionId: !!jsessionId,
-      jsessionIdPreview: jsessionId ? jsessionId.slice(0, 30) + "..." : null,
     },
   };
 
   // 1. Activity page HTML inspection
   try {
-    const r = await fetch(`https://www.linkedin.com/in/${vanityName}/recent-activity/all/`, {
+    const r = await debugLinkedInFetch(`https://www.linkedin.com/in/${vanityName}/recent-activity/all/`, {
       headers: htmlHeaders,
       redirect: "follow",
-    });
+    }, sessionCookie);
     const html = await r.text();
 
     const jsonBlocks = extractCodeBlocks(html);
@@ -155,7 +177,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
   for (const url of apiEndpoints) {
     const label = url.split("?")[0].split("/").slice(-2).join("/");
     try {
-      const r = await fetch(url, { headers: apiHeaders, redirect: "follow" });
+      const r = await debugLinkedInFetch(url, { headers: apiHeaders, redirect: "follow" }, sessionCookie);
       const text = r.ok ? await r.text() : null;
       let parsed = null;
       if (text) {

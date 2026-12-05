@@ -45,6 +45,8 @@ _VIEWPORTS = [
 
 class BrowserManager:
     """Async context manager for Playwright browser lifecycle."""
+
+    _persistent_contexts: Dict[str, "BrowserManager"] = {}
     
     def __init__(
         self,
@@ -52,6 +54,11 @@ class BrowserManager:
         slow_mo: int = 0,
         viewport: Optional[Dict[str, int]] = None,
         user_agent: Optional[str] = None,
+        locale: str = "en-US",
+        timezone_id: str = "UTC",
+        device_scale_factor: float = 1,
+        platform: str = "Win32",
+        reuse_key: Optional[str] = None,
         **launch_options: Any
     ):
         """
@@ -68,11 +75,18 @@ class BrowserManager:
         """
         self.headless = headless
         self.slow_mo = slow_mo
-        # Randomise viewport per session so window dimensions vary naturally.
-        self.viewport = viewport or random.choice(_VIEWPORTS)
+        # Session identity must be stable.  Callers supply a captured fingerprint
+        # or a deterministic fallback rather than rotating on each browser launch.
+        self.viewport = viewport or {"width": 1366, "height": 768}
         # Do NOT default to a hardcoded UA string — Playwright's built-in Chromium
         # UA is self-consistent with all JS APIs; any override risks a version mismatch.
         self.user_agent = user_agent  # None = use real Chromium UA
+        self.locale = locale
+        self.timezone_id = timezone_id
+        self.device_scale_factor = device_scale_factor
+        self.platform = platform
+        self.reuse_key = reuse_key
+        self.reused = False
         self.launch_options = launch_options
         
         self._playwright: Optional[Playwright] = None
@@ -92,6 +106,16 @@ class BrowserManager:
     
     async def start(self) -> None:
         """Start Playwright and launch browser with stealth anti-detection flags."""
+        if self.reuse_key:
+            existing = self._persistent_contexts.get(self.reuse_key)
+            if existing and existing._context and existing._browser:
+                self._playwright = existing._playwright
+                self._browser = existing._browser
+                self._context = existing._context
+                self._page = existing._page
+                self._is_authenticated = existing._is_authenticated
+                self.reused = True
+                return
         try:
             self._playwright = await async_playwright().start()
 
@@ -130,12 +154,6 @@ class BrowserManager:
 
             logger.info(f"Browser launched (headless={self.headless})")
 
-            # Randomise locale/timezone so each session looks like a different real user's region
-            _locale = random.choice(["en-US", "en-GB", "en-CA", "en-AU"])
-            _timezone = random.choice([
-                "America/New_York", "America/Chicago", "America/Los_Angeles",
-                "Europe/London", "Europe/Berlin", "America/Toronto",
-            ])
             # ── User-Agent: always present as Windows Chrome ──────────────────
             # LinkedIn session cookies are created on the user's Windows/Mac desktop
             # Chrome. On a Linux production server Playwright's real UA contains
@@ -165,17 +183,16 @@ class BrowserManager:
 
             # Caller-supplied UA takes highest priority
             _effective_ua = self.user_agent or _win_ua
-            logger.info(f"Raw browser UA : {_raw_ua}")
-            logger.info(f"Effective UA   : {_effective_ua}")
 
             self._context = await self._browser.new_context(
                 viewport=self.viewport,
-                locale=_locale,
-                timezone_id=_timezone,
+                locale=self.locale,
+                timezone_id=self.timezone_id,
+                device_scale_factor=self.device_scale_factor,
                 color_scheme="light",
                 user_agent=_effective_ua,
                 extra_http_headers={
-                    "Accept-Language": f"{_locale},{_locale.split('-')[0]};q=0.9,en;q=0.8",
+                    "Accept-Language": f"{self.locale},{self.locale.split('-')[0]};q=0.9,en;q=0.8",
                 },
             )
             self._page = await self._context.new_page()
@@ -301,28 +318,8 @@ class BrowserManager:
                     // identified when the same exact pixel hash is seen on a new "user".
                     // Add 1-pixel-in-20 of sub-lsb noise so hashes differ between sessions
                     // while remaining visually identical.
-                    try {
-                        const _toDataURL = HTMLCanvasElement.prototype.toDataURL;
-                        HTMLCanvasElement.prototype.toDataURL = function(type, quality) {
-                            const ctx = this.getContext('2d');
-                            if (ctx) {
-                                const img = ctx.getImageData(0, 0, this.width || 1, this.height || 1);
-                                for (let i = 0; i < img.data.length; i += 4) {
-                                    if (Math.random() < 0.04) img.data[i] ^= 1;
-                                }
-                                ctx.putImageData(img, 0, 0);
-                            }
-                            return _toDataURL.call(this, type, quality);
-                        };
-                        const _getImageData = CanvasRenderingContext2D.prototype.getImageData;
-                        CanvasRenderingContext2D.prototype.getImageData = function(x, y, w, h) {
-                            const data = _getImageData.call(this, x, y, w, h);
-                            for (let i = 0; i < data.data.length; i += 4) {
-                                if (Math.random() < 0.03) data.data[i] ^= 1;
-                            }
-                            return data;
-                        };
-                    } catch(e) {}
+                    // Leave canvas output untouched.  Per-request noise created a
+                    // different fingerprint for the same persisted session.
 
                     // ── 9. iframe contentWindow.navigator.webdriver ──────────────────
                     // Some detectors create a hidden iframe and read its navigator — patch
@@ -344,6 +341,10 @@ class BrowserManager:
                     } catch(e) {}
                 })();
             """)
+            _platform_value = "MacIntel" if self.platform.lower().startswith("mac") else "Win32"
+            await self._context.add_init_script(
+                f"Object.defineProperty(navigator, 'platform', {{ get: () => {json.dumps(_platform_value)}, configurable: true }});"
+            )
 
             # playwright-stealth v2: masks additional automation signals on top of our patches
             try:
@@ -355,6 +356,8 @@ class BrowserManager:
             except Exception as e:
                 logger.warning(f"playwright-stealth error (non-fatal): {e}")
 
+            if self.reuse_key:
+                self._persistent_contexts[self.reuse_key] = self
             logger.info("Browser context and page created")
 
         except Exception as e:
@@ -364,6 +367,10 @@ class BrowserManager:
 
     async def close(self) -> None:
         """Close browser and cleanup resources."""
+        if self.reuse_key and (
+            self.reused or self._persistent_contexts.get(self.reuse_key) is self
+        ):
+            return
         try:
             if self._page:
                 await self._page.close()
@@ -385,6 +392,14 @@ class BrowserManager:
             
         except Exception as e:
             logger.error(f"Error closing browser: {e}")
+
+    @classmethod
+    async def close_reused(cls, reuse_key: str) -> None:
+        """Dispose a persistent context when its cron session stops or changes."""
+        manager = cls._persistent_contexts.pop(reuse_key, None)
+        if manager:
+            manager.reuse_key = None
+            await manager.close()
     
     async def new_page(self) -> Page:
         """

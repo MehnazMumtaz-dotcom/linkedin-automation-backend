@@ -37,7 +37,10 @@ router.get("/", async (_req: Request, res: Response) => {
           .eq("status", "active")
           .limit(1)
           .maybeSingle();
-        if (data) activeBots.add(botName);
+        // An active row can be a fingerprint-only metadata update. It is not
+        // evidence of a new authenticated session, so it must not resolve an
+        // existing expiry alert here.
+        void data;
       })
     );
 

@@ -45,12 +45,17 @@ export function broadcastSSE(event: string, data: unknown): void {
  * (runs in the Python Playwright engine, mirrored into these globals).
  */
 export function getCronStatuses() {
+  const extensionEngine = process.env.CINDY_ENGINE !== "python";
+  const relayActive = typeof g.cindy_relay_lastHeartbeat === "number" && Date.now() - g.cindy_relay_lastHeartbeat < 7 * 60 * 1000;
   return {
     inbox: {
       cindy: {
-        running: !!g.cindy_inbox_running,
+        running: extensionEngine ? !!g.cindy_relay_cron_enabled : !!g.cindy_inbox_running,
         suspended: !!g.cindy_inbox_sessionSuspended,
-        lastRun: g.cindy_inbox_lastRun ?? null,
+        lastRun: extensionEngine ? g.cindy_relay_lastRun ?? null : g.cindy_inbox_lastRun ?? null,
+        relayActive,
+        relayCronEnabled: !!g.cindy_relay_cron_enabled,
+        engine: extensionEngine ? "extension" : "python",
       },
     },
     grow: {} as Record<string, { running: boolean; suspended: boolean; lastRun: string | null }>,

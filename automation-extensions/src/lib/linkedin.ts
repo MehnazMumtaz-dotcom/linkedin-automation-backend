@@ -4,6 +4,8 @@
  */
 
 import { Request } from "express";
+import { buildStableLinkedInHeaders, getSessionFingerprint, SessionFingerprint } from "./fingerprint";
+import { writeLinkedInAudit } from "./linkedinAudit";
 
 export interface LinkedInProfile {
   name: string;
@@ -19,25 +21,40 @@ export async function getLinkedInCookies(req?: Request): Promise<string | null> 
   try {
     const { getBotSession } = await import("./supabase");
     const session = await getBotSession("cindy");
-    if (session?.extra_data?.rawCookies) return session.extra_data.rawCookies as string;
-    if ((session as any)?.raw_cookies) return (session as any).raw_cookies as string;
+    const rawCookies = session?.extra_data?.rawCookies ?? (session as any)?.raw_cookies;
+    if (typeof rawCookies === "string") {
+      const { isKnownFailedLinkedInSession } = await import("./sessionState");
+      return isKnownFailedLinkedInSession(rawCookies) ? null : rawCookies;
+    }
+    // The database was reached and there is no active li_session. Do not revive
+    // an expired DB session by falling back to a stale localhost browser cookie.
+    return null;
   } catch {
     // DB unavailable — fall through to cookie
   }
   // Express cookie (requires cookie-parser middleware)
-  return (req?.cookies?.li_session as string | undefined) ?? null;
+  const fallback = (req?.cookies?.li_session as string | undefined) ?? null;
+  if (!fallback) return null;
+  const { isKnownFailedLinkedInSession } = await import("./sessionState");
+  return isKnownFailedLinkedInSession(fallback) ? null : fallback;
 }
 
 export async function getLinkedInCookiesForCron(fallback?: string | null): Promise<string | null> {
   try {
     const { getBotSession } = await import("./supabase");
     const session = await getBotSession("cindy");
-    if (session?.extra_data?.rawCookies) return session.extra_data.rawCookies as string;
-    if ((session as any)?.raw_cookies) return (session as any).raw_cookies as string;
+    const rawCookies = session?.extra_data?.rawCookies ?? (session as any)?.raw_cookies;
+    if (typeof rawCookies === "string") {
+      const { isKnownFailedLinkedInSession } = await import("./sessionState");
+      return isKnownFailedLinkedInSession(rawCookies) ? null : rawCookies;
+    }
+    return null;
   } catch {
     // DB unavailable
   }
-  return fallback ?? null;
+  if (!fallback) return null;
+  const { isKnownFailedLinkedInSession } = await import("./sessionState");
+  return isKnownFailedLinkedInSession(fallback) ? null : fallback;
 }
 
 // ─── cookie helpers ────────────────────────────────────────────────────────────
@@ -74,22 +91,11 @@ export function extractVanityName(url: string): string {
 
 // ─── Human-like header variation helpers ──────────────────────────────────────
 
-const _LI_UAS = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-];
-
-function _pickLiUA(): string {
-  return _LI_UAS[Math.floor(Math.random() * _LI_UAS.length)];
-}
-
 // ─── header builders ───────────────────────────────────────────────────────────
 
 function buildHeaders(
   cookieString: string,
+  fingerprint: SessionFingerprint,
   accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 ): Record<string, string> {
   const jsessionId = extractJsessionId(cookieString);
@@ -104,33 +110,14 @@ function buildHeaders(
     cookieParts.push(`${k}=${v}`);
   }
 
-  const ua = _pickLiUA();
-  const chromeVer = ua.match(/Chrome\/([\d.]+)/)?.[1]?.split(".")[0] ?? "124";
-
-  const headers: Record<string, string> = {
-    Cookie: cookieParts.join("; "),
-    "User-Agent": ua,
-    Accept: accept,
-    "Accept-Language": "en-US,en;q=0.9",
-    Referer: "https://www.linkedin.com/feed/",
-    Origin: "https://www.linkedin.com",
-    "Sec-Fetch-Site": "same-origin",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-User": "?1",
-    "Sec-Fetch-Dest": "document",
-    "Upgrade-Insecure-Requests": "1",
-    "sec-ch-ua": `"Chromium";v="${chromeVer}", "Google Chrome";v="${chromeVer}", "Not-A.Brand";v="99"`,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-  };
-
-  if (jsessionId) {
-    headers["csrf-token"] = jsessionId;
-    headers["x-li-lang"] = "en_US";
-    headers["x-restli-protocol-version"] = "2.0.0";
-  }
-
-  return headers;
+  return buildStableLinkedInHeaders(
+    cookieParts.join("; "),
+    jsessionId,
+    fingerprint,
+    accept,
+    "https://www.linkedin.com/feed/",
+    "navigate",
+  );
 }
 
 const _LI_AUTH_PATHS = ["/login", "/authwall", "/checkpoint", "/challenge", "/platform-change", "/uas/"];
@@ -141,18 +128,38 @@ function _isAuthUrl(url: string): boolean {
 async function safeFetch(
   url: string,
   headers: Record<string, string>,
-  followRedirects = false
+  followRedirects = false,
+  caller = "validate",
 ): Promise<Response | null> {
+  const rawCookies = headers.Cookie ?? headers.cookie ?? "";
   try {
-    const res = await fetch(url, {
+    // Always look at the first response ourselves: a dead session comes back
+    // as a 302 to the same URL with "li_at=delete me", and following that
+    // loops ~20 times (tens of seconds) before failing.
+    const first = await fetch(url, {
       headers,
-      redirect: followRedirects ? "follow" : "manual",
+      redirect: "manual",
+      // Never hang: a stalled LinkedIn request used to block the extension's
+      // "Replace in DB" call until the browser gave up.
+      signal: AbortSignal.timeout(40000),
     });
+    const deleted = first.headers.getSetCookie?.().some(
+      (c) => /^li_at=/i.test(c.trim()) && /(delete me|max-age=0|expires=thu, 01[- ]jan[- ]1970)/i.test(c)
+    ) ?? false;
+    const authRedirect = _isAuthUrl(first.headers.get("location") || "");
+    void writeLinkedInAudit({ client: "node", caller, method: "GET", url, status: first.status, liAtDeleted: deleted, authRedirect, rawCookies });
+    if (first.status >= 300 && first.status < 400) {
+      if (deleted || authRedirect) return null;
+    }
+    const res = followRedirects && first.status >= 300 && first.status < 400
+      ? await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(40000) })
+      : first;
     if (!followRedirects && res.status >= 300 && res.status < 400) {
       // Small human-like pause before following platform/IP-change redirects
       await new Promise(r => setTimeout(r, Math.floor(Math.random() * 1200) + 600));
-      const retryRes = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(15000) });
+      const retryRes = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(40000) });
       const finalUrl = retryRes.url || "";
+      void writeLinkedInAudit({ client: "node", caller, method: "GET", url, status: retryRes.status, liAtDeleted: false, authRedirect: _isAuthUrl(finalUrl), rawCookies });
       if (_isAuthUrl(finalUrl) || retryRes.status === 401 || retryRes.status === 403) return null;
       return retryRes;
     }
@@ -160,6 +167,7 @@ async function safeFetch(
     if (res.status === 401 || res.status === 403) return null;
     return res;
   } catch (err) {
+    void writeLinkedInAudit({ client: "node", caller, method: "GET", url, status: null, liAtDeleted: false, authRedirect: false, rawCookies });
     console.error("safeFetch error:", url, err);
     return null;
   }
@@ -181,14 +189,16 @@ function decodeHtmlEntities(str: string): string {
 // ─── validate ─────────────────────────────────────────────────────────────────
 
 export async function validateCookie(
-  cookieString: string
+  cookieString: string,
+  suppliedFingerprint?: SessionFingerprint,
 ): Promise<{ valid: boolean; name?: string }> {
   const liAt = extractLiAt(cookieString);
   if (!liAt) return { valid: false };
 
+  const fingerprint = suppliedFingerprint ?? await getSessionFingerprint(cookieString);
   const res = await safeFetch(
     "https://www.linkedin.com/feed/",
-    buildHeaders(cookieString),
+    buildHeaders(cookieString, fingerprint),
     true
   );
 
@@ -197,7 +207,12 @@ export async function validateCookie(
   // If the final redirect URL is an auth page, cookies are expired
   if (_isAuthUrl(res.url || "")) return { valid: false };
 
-  const html = await res.text();
+  let html = "";
+  try {
+    html = await res.text();
+  } catch {
+    return { valid: false };
+  }
 
   if (
     html.includes("login-form") ||
@@ -295,6 +310,7 @@ function extractProfileFromEmbeddedJson(
 
 async function fetchProfileFromApi(
   cookieString: string,
+  fingerprint: SessionFingerprint,
   vanityName: string,
   profileUrl: string
 ): Promise<LinkedInProfile> {
@@ -307,27 +323,24 @@ async function fetchProfileFromApi(
     if (k !== "li_at" && k !== "JSESSIONID") cookieParts.push(`${k}=${v}`);
   }
 
-  const _ua = _pickLiUA();
-  const _cv = _ua.match(/Chrome\/([\d.]+)/)?.[1]?.split(".")[0] ?? "124";
-  const apiHeaders: Record<string, string> = {
-    Cookie: cookieParts.join("; "),
-    "csrf-token": jsessionId ?? "ajax:0000000000000000000",
-    "User-Agent": _ua,
-    Accept: "application/vnd.linkedin.normalized+json+2.1",
-    "Accept-Language": "en-US,en;q=0.9",
-    Referer: "https://www.linkedin.com/feed/",
-    "x-li-lang": "en_US",
-    "x-restli-protocol-version": "2.0.0",
-    "sec-ch-ua": `"Chromium";v="${_cv}", "Google Chrome";v="${_cv}", "Not-A.Brand";v="99"`,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-  };
+  const apiHeaders = buildStableLinkedInHeaders(
+    cookieParts.join("; "),
+    jsessionId,
+    fingerprint,
+    "application/vnd.linkedin.normalized+json+2.1",
+    "https://www.linkedin.com/feed/",
+  );
 
   try {
     const res = await fetch(
       `https://www.linkedin.com/voyager/api/identity/profiles/${vanityName}`,
-      { headers: apiHeaders, redirect: "follow" }
+      { headers: apiHeaders, redirect: "follow", signal: AbortSignal.timeout(40000) }
     );
+    void writeLinkedInAudit({
+      client: "node", caller: "profile", method: "GET",
+      url: `https://www.linkedin.com/voyager/api/identity/profiles/${vanityName}`,
+      status: res.status, liAtDeleted: false, authRedirect: _isAuthUrl(res.url || ""), rawCookies: cookieString,
+    });
     if (res.ok) {
       const data = await res.json();
       const profile = data?.profile ?? data;
@@ -348,17 +361,18 @@ export async function fetchProfile(
   vanityName: string
 ): Promise<LinkedInProfile> {
   const profileUrl = `https://www.linkedin.com/in/${encodeURIComponent(vanityName)}/`;
+  const fingerprint = await getSessionFingerprint(cookieString);
 
-  const res = await safeFetch(profileUrl, buildHeaders(cookieString), true);
+  const res = await safeFetch(profileUrl, buildHeaders(cookieString, fingerprint), true, "profile");
 
   if (!res?.ok) {
-    return await fetchProfileFromApi(cookieString, vanityName, profileUrl);
+    return await fetchProfileFromApi(cookieString, fingerprint, vanityName, profileUrl);
   }
 
   const html = await res.text();
 
   if (html.includes("authwall") || html.includes("login-form") || html.includes('"isAnonymous":true')) {
-    return await fetchProfileFromApi(cookieString, vanityName, profileUrl);
+    return await fetchProfileFromApi(cookieString, fingerprint, vanityName, profileUrl);
   }
 
   const profile = parseProfileFromHtml(html, vanityName, profileUrl);
@@ -368,7 +382,7 @@ export async function fetchProfile(
     if (jsonProfile && jsonProfile.name !== vanityName && jsonProfile.name !== "LinkedIn") {
       return jsonProfile;
     }
-    const apiProfile = await fetchProfileFromApi(cookieString, vanityName, profileUrl);
+    const apiProfile = await fetchProfileFromApi(cookieString, fingerprint, vanityName, profileUrl);
     if (apiProfile.name !== vanityName && apiProfile.name !== "LinkedIn") {
       return apiProfile;
     }

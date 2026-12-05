@@ -3,3 +3,7 @@
 AGENTS.md
 CLAUDE.md
 GEMINI.md
+
+# Local diagnostics and Supabase CLI state
+linkedin-audit.log
+supabase/.temp/

@@ -291,9 +291,9 @@ class PersonPostsScraper(BaseScraper):
 
             if (!targetUrn) {
                 const currentUrl = window.location.href;
-                const urlMatch = currentUrl.match(/activity:(\d{5,})/) || 
-                                 currentUrl.match(/posts\/[^-]*-(\d{5,})/) ||
-                                 currentUrl.match(/(\d{18,})/);
+                const urlMatch = currentUrl.match(/activity:(\\d{5,})/) ||
+                                 currentUrl.match(/posts\\/[^-]*-(\\d{5,})/) ||
+                                 currentUrl.match(/(\\d{18,})/);
                 if (urlMatch) targetUrn = 'urn:li:activity:' + urlMatch[1];
             }
 
@@ -320,7 +320,7 @@ class PersonPostsScraper(BaseScraper):
 
             function isValidActivityUrn(urn) {
                 if (!urn) return false;
-                return /urn:li:(?:activity|ugcPost|share):\d{5,}/.test(urn);
+                return /urn:li:(?:activity|ugcPost|share):\\d{5,}/.test(urn);
             }
 
             function getPostAuthorVanity(el) {
@@ -338,8 +338,8 @@ class PersonPostsScraper(BaseScraper):
                         const actorLink = el.querySelector(sel);
                         if (actorLink) {
                             const href = actorLink.getAttribute('href') || '';
-                            const m = href.match(/\/in\/([^/?#]+)/);
-                            if (m) return m[1].toLowerCase().replace(/\/$/, '');
+                            const m = href.match(/\\/in\\/([^/?#]+)/);
+                            if (m) return m[1].toLowerCase().replace(/\\/$/, '');
                         }
                     } catch(e) {}
                 }
@@ -356,12 +356,12 @@ class PersonPostsScraper(BaseScraper):
                     node = node.parentElement;
                 }
                 const inner = el.innerHTML || '';
-                const m = inner.match(/urn:li:(?:activity|ugcPost|share):(\d{5,})/);
+                const m = inner.match(/urn:li:(?:activity|ugcPost|share):(\\d{5,})/);
                 if (m) return m[0];
                 const links = el.querySelectorAll('a[href*="feed/update"]');
                 for (const link of links) {
                     const href = link.getAttribute('href') || '';
-                    const hm = href.match(/urn:li:activity:(\d{5,})/);
+                    const hm = href.match(/urn:li:activity:(\\d{5,})/);
                     if (hm) return hm[0];
                 }
                 return null;
@@ -612,7 +612,7 @@ class PersonPostsScraper(BaseScraper):
 
             // == Strategy 5: scan innerHTML for activity URNs, find enclosing container ==
             if (posts.length === 0) {
-                const urnRegex = /urn:li:(?:activity|ugcPost|share):(\d{5,})/g;
+                const urnRegex = /urn:li:(?:activity|ugcPost|share):(\\d{5,})/g;
                 const allMatches = [...feedScope.innerHTML.matchAll(urnRegex)];
                 let uniqueUrns = [...new Set(allMatches.map(m => m[0]))];
                 
@@ -651,7 +651,7 @@ class PersonPostsScraper(BaseScraper):
                 debug.s6_links = feedLinks.length;
                 for (const link of feedLinks) {
                     const href = link.getAttribute('href') || '';
-                    const m = href.match(/urn:li:activity:(\d{5,})/);
+                    const m = href.match(/urn:li:activity:(\\d{5,})/);
                     if (!m) continue;
                     const urn = 'urn:li:activity:' + m[1];
                     if (seenUrns.has(urn)) continue;

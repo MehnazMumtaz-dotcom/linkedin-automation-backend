@@ -1,8 +1,11 @@
 import { Router, Request, Response } from "express";
 import { validateCookie, extractLiAt, extractJsessionId } from "../lib/linkedin";
 import { resolveSessionAlert } from "../lib/sessionAlert";
-import { supabase, getBotId, saveLinkedInSession } from "../lib/supabase";
+import { supabase, getBotId, getBotSession, saveLinkedInSession } from "../lib/supabase";
 import { broadcastSSE } from "../lib/sseEmitter";
+import { normalizeSessionFingerprint } from "../lib/fingerprint";
+import { shortSessionHash } from "../lib/sessionHash";
+import { clearFailedLinkedInSession } from "../lib/sessionState";
 
 const router = Router();
 
@@ -34,13 +37,19 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const result = await validateCookie(rawCookie);
-    if (!result.valid) {
-      res.status(401).json({ error: "LinkedIn rejected these cookies. They may be expired. Please copy fresh cookies from your browser." });
-      return;
+    const fingerprint = normalizeSessionFingerprint({ userAgent: req.get("user-agent") ?? "" }, liAt);
+    // The normal transport is the extension in the user's Chrome profile. Do
+    // not validate pasted browser cookies from a server-side HTTP client unless
+    // an operator explicitly opts into legacy diagnostics.
+    let name = "LinkedIn User";
+    if (process.env.ALLOW_SERVER_LINKEDIN === "true") {
+      const result = await validateCookie(rawCookie, fingerprint);
+      if (!result.valid) {
+        res.status(401).json({ error: "LinkedIn rejected these cookies. They may be expired. Please copy fresh cookies from your browser." });
+        return;
+      }
+      name = result.name ?? name;
     }
-
-    const name = result.name ?? "LinkedIn User";
 
     const cookieOpts = {
       secure: process.env.NODE_ENV === "production",
@@ -54,19 +63,22 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
 
     // Persist to DB
     try {
-      await saveLinkedInSession({ rawCookies: rawCookie, extra: { name } });
+      // Manual paste does not have userAgentData/screen details. Preserve a
+      // stable fallback based on the submitting browser's User-Agent instead
+      // of inventing a fresh identity on every use.
+      const previous = await getBotSession("cindy");
+      const replaced = previous?.status !== "active" || shortSessionHash(previous?.extra_data?.rawCookies ?? previous?.raw_cookies) !== shortSessionHash(rawCookie);
+      await saveLinkedInSession({ rawCookies: rawCookie, extra: { name, fingerprint } });
+      if (replaced) {
+        clearFailedLinkedInSession(rawCookie);
+        await resolveSessionAlert("cindy");
+        const _g = globalThis as any;
+        _g.cindy_inbox_sessionSuspended = false;
+        broadcastSSE("session-renewed", { botName: "cindy", sessionType: "li_session" });
+      }
     } catch (dbErr) {
       console.error("[auth] Failed to save LinkedIn session to DB:", dbErr);
     }
-
-    await resolveSessionAlert("cindy");
-
-    // Clear suspended flag so cindy inbox cron resumes on next tick
-    const _g = globalThis as any;
-    _g.cindy_inbox_sessionSuspended = false;
-
-    // Notify all open frontend tabs
-    broadcastSSE("session-renewed", { botName: "cindy", sessionType: "li_session" });
 
     res.json({ success: true, name });
   } catch (err) {
@@ -76,48 +88,58 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
 });
 
 // GET /api/auth — check session status
+// The database is the source of truth (the extension, the login page and the
+// Cindy cron all write there). The browser cookie is only a fallback for when
+// the DB is unavailable or has never stored a session — previously the cookie
+// was checked first, so the UI kept saying "connected" after the session had
+// expired and showed an empty inbox instead of asking for a new session.
 router.get("/", async (req: Request, res: Response): Promise<void> => {
-  // Check browser cookie first
-  const session = req.cookies?.li_session;
-  const name = req.cookies?.li_name;
+  const cookieSession = req.cookies?.li_session as string | undefined;
+  const cookieName = req.cookies?.li_name as string | undefined;
 
-  if (session) {
-    res.json({ authenticated: true, name: name ?? "LinkedIn User" });
-    return;
-  }
+  const cookieOpts = {
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict" as const,
+    path: "/",
+    maxAge: COOKIE_MAX_AGE * 1000,
+  };
 
-  // Fallback: Check DB — covers both manual auth (extra_data.rawCookies) and
-  // extension update (raw_cookies column) paths
   try {
     const cindyId = await getBotId("cindy");
-    const { data: doc } = await supabase
+    const { data: rows, error } = await supabase
       .from("bot_sessions")
       .select("extra_data, status, raw_cookies")
       .eq("bot_id", cindyId)
       .eq("session_type", "li_session")
-      .eq("status", "active")
       .order("saved_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    if (error) throw new Error(error.message);
 
+    const doc = rows?.[0];
     const dbSession = (doc?.extra_data?.rawCookies ?? (doc as any)?.raw_cookies) as string | undefined;
-    if (dbSession) {
-      const dbName = (doc?.extra_data?.name as string) ?? "LinkedIn User";
 
-      const cookieOpts = {
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "strict" as const,
-        path: "/",
-        maxAge: COOKIE_MAX_AGE * 1000,
-      };
+    if (doc && doc.status === "active" && dbSession) {
+      const dbName = (doc.extra_data?.name as string) ?? "LinkedIn User";
       res.cookie("li_session", dbSession, { ...cookieOpts, httpOnly: true });
       res.cookie("li_name", dbName, { ...cookieOpts, httpOnly: false });
-
       res.json({ authenticated: true, name: dbName });
       return;
     }
+
+    if (doc && doc.status !== "active") {
+      // Session explicitly expired / logged out — the old browser cookie is stale.
+      res.clearCookie("li_session");
+      res.clearCookie("li_name");
+      res.json({ authenticated: false, expired: true });
+      return;
+    }
   } catch (err) {
-    console.error("[auth GET] DB session sync failed:", err);
+    console.error("[auth GET] DB session check failed — falling back to browser cookie:", err instanceof Error ? err.message : err);
+  }
+
+  if (cookieSession) {
+    res.json({ authenticated: true, name: cookieName ?? "LinkedIn User" });
+    return;
   }
 
   res.json({ authenticated: false });
