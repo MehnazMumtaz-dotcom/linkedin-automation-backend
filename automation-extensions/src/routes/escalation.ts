@@ -2,6 +2,9 @@ import { Router, Request, Response } from "express";
 import { supabase, getBotId, toCamel } from "../lib/supabase";
 import { broadcastSSE } from "../lib/sseEmitter";
 import { DEFAULT_BOT, isSuiteBot } from "../lib/suite";
+import { listScope, ownerFields, scopeMessage } from "../lib/accountScope";
+
+const EMPTY_COUNTS = { all: 0, pending: 0, resolved: 0 };
 
 const router = Router();
 
@@ -13,9 +16,14 @@ router.get("/", async (req: Request, res: Response) => {
     const botName = isSuiteBot(requested) ? requested : DEFAULT_BOT;
     const status  = req.query.status as string | undefined;
 
+    // Only the connected LinkedIn account's escalations.
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.json({ success: true, escalations: [], counts: EMPTY_COUNTS, scope: scope.reason });
+
     let q = supabase
       .from("escalations")
       .select("*, bots(name)")
+      .eq("account_urn", scope.urn)
       .order("created_at", { ascending: false })
       .limit(200);
 
@@ -33,7 +41,7 @@ router.get("/", async (req: Request, res: Response) => {
     if (error) throw error;
 
     // Counts via separate queries (parallel)
-    let countQ = supabase.from("escalations").select("status");
+    let countQ = supabase.from("escalations").select("status").eq("account_urn", scope.urn);
     if (botName) {
       const botId = await getBotId(botName);
       countQ = (countQ as any).eq("bot_id", botId);
@@ -97,6 +105,7 @@ router.post("/", async (req: Request, res: Response) => {
     const { data: created, error } = await supabase
       .from("escalations")
       .insert({
+        ...(await ownerFields()),
         bot_id: botId,
         conversation_id: convId,
         platform: platform || botName,
@@ -134,7 +143,10 @@ router.patch("/", async (req: Request, res: Response) => {
     if (status === "resolved") updates.resolved_at = new Date().toISOString();
     if (status === "reminded") updates.reminder_sent_at = new Date().toISOString();
 
-    await supabase.from("escalations").update(updates).eq("id", id);
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.status(409).json({ error: scopeMessage(scope.reason) });
+    const { data: changed } = await supabase.from("escalations").update(updates).eq("id", id).eq("account_urn", scope.urn).select("id");
+    if (!changed?.length) return res.status(404).json({ error: "Escalation not found for this LinkedIn account." });
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" });
@@ -145,10 +157,13 @@ router.patch("/", async (req: Request, res: Response) => {
 router.get("/reminder", async (_req: Request, res: Response) => {
   try {
     const cindyId = await getBotId(DEFAULT_BOT);
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.json({ success: true, escalations: [] });
     const { data: escalations } = await supabase
       .from("escalations")
       .select("id, bot_id, platform, sender_name, created_at, reason, bots(name)")
       .eq("bot_id", cindyId)
+      .eq("account_urn", scope.urn)
       .in("status", ["pending", "reminded"])
       .order("created_at", { ascending: false })
       .limit(100);
@@ -175,6 +190,8 @@ router.delete("/", async (req: Request, res: Response) => {
     const id       = req.query.id as string;
     const botName  = req.query.botId as string;
     const deleteAllResolved = req.query.deleteAllResolved === "true";
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.status(409).json({ error: scopeMessage(scope.reason) });
 
     if (deleteAllResolved && botName) {
       const botId = await getBotId(botName);
@@ -182,13 +199,14 @@ router.delete("/", async (req: Request, res: Response) => {
         .from("escalations")
         .delete()
         .eq("bot_id", botId)
+        .eq("account_urn", scope.urn)
         .eq("status", "resolved")
         .select("id");
       return res.json({ success: true, count: deleted?.length ?? 0 });
     }
 
     if (!id) return res.status(400).json({ error: "id is required." });
-    await supabase.from("escalations").delete().eq("id", id);
+    await supabase.from("escalations").delete().eq("id", id).eq("account_urn", scope.urn);
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" });

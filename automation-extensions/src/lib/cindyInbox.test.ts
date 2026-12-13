@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseUnread } from "./cindyInbox";
+import { parseUnread, inboxViewerAccount } from "./cindyInbox";
 
 const viewer = "urn:li:fsd_profile:self";
 const message = (name: string, text: string, actor = "urn:li:fsd_profile:other") => ({
@@ -40,4 +40,75 @@ test("parseUnread excludes LinkedIn system and sponsored threads", () => {
   ]), viewer);
   assert.equal(result.unread.length, 0);
   assert.equal(result.summary.excluded.systemOrPromo, 2);
+});
+
+test("parseUnread skips threads LinkedIn files under a sponsored category", () => {
+  const result = parseUnread(raw([
+    { backendUrn: "urn:li:messagingThread:ad", categories: ["INBOX", "SPONSORED"], read: false, messages: { elements: [message("Promo", "Buy now")] } },
+    { backendUrn: "urn:li:messagingThread:real", categories: ["INBOX", "PRIMARY_INBOX"], read: false, messages: { elements: [message("Ava", "Hi")] } },
+  ]), viewer);
+  assert.deepEqual(result.unread.map((m) => m.senderName), ["Ava"]);
+  assert.equal(result.summary.excluded.systemOrPromo, 1);
+});
+
+test("parseUnread lists recent read conversations whose last message is from the other person", () => {
+  const viewer = "urn:li:fsd_profile:viewer";
+  const now = 1_800_000_000_000;
+  const msg = (actor: string, at: number, text = "hello") => ({
+    entityUrn: `urn:li:msg_message:${actor}-${at}`, deliveredAt: at, body: { text },
+    actor: { hostIdentityUrn: actor, participantType: { member: { firstName: { text: "Ali" }, lastName: { text: "Khan" } } } },
+  });
+  const conv = (id: string, read: boolean, m: any) => ({
+    entityUrn: `urn:li:msg_conversation:${id}`, read, unreadCount: read ? 0 : 1, messages: { elements: [m] },
+  });
+  const result = parseUnread({ data: { messengerConversationsBySyncToken: { elements: [
+    conv("a", true, msg("urn:li:fsd_profile:ali", now - 60_000)),          // read, theirs, recent → awaiting
+    conv("b", true, msg(viewer, now - 60_000)),                            // read, mine → no
+    conv("c", true, msg("urn:li:fsd_profile:old", now - 30 * 86_400_000)), // read, too old → no
+    conv("d", false, msg("urn:li:fsd_profile:sara", now - 1000)),          // unread → unread list
+  ] } } }, viewer, now);
+  assert.equal(result.unread.length, 1);
+  assert.equal(result.awaitingReply.length, 1);
+  assert.equal(result.awaitingReply[0].senderName, "Ali Khan");
+  assert.equal(result.awaitingReply[0].status, "read");
+  assert.equal(result.summary.awaitingReply, 1);
+});
+
+test("inboxViewerAccount reads the mailbox owner's own participant entry", () => {
+  const viewer = "urn:li:fsd_profile:VIEWER1";
+  const member = (first: string, last: string, distance: string, extra: Record<string, unknown> = {}) => ({
+    profileUrl: `https://www.linkedin.com/in/ACoAA${first}1234567890`,
+    firstName: { text: first }, lastName: { text: last }, distance,
+    headline: { text: `${first} headline` },
+    profilePicture: {
+      rootUrl: "https://media.licdn.com/dms/image/v2/ABC/profile-displayphoto-shrink_",
+      artifacts: [
+        { width: 100, fileIdentifyingUrlPathSegment: "100_100/x.jpg" },
+        { width: 800, fileIdentifyingUrlPathSegment: "800_800/x.jpg" },
+        { width: 200, fileIdentifyingUrlPathSegment: "200_200/x.jpg" },
+      ],
+    },
+    ...extra,
+  });
+  const raw = { data: { messengerConversationsBySyncToken: { elements: [{
+    conversationParticipants: [
+      { hostIdentityUrn: "urn:li:fsd_profile:OTHER", participantType: { member: member("Sara", "Ali", "DISTANCE_1") } },
+      { hostIdentityUrn: viewer, participantType: { member: member("Me", "Myself", "SELF") } },
+    ],
+  }] } } };
+
+  const account = inboxViewerAccount(raw, viewer);
+  assert.equal(account?.name, "Me Myself");
+  assert.equal(account?.headline, "Me headline");
+  assert.equal(account?.pictureUrl, "https://media.licdn.com/dms/image/v2/ABC/profile-displayphoto-shrink_200_200/x.jpg");
+  assert.match(account?.profileUrl ?? "", /^https:\/\/www\.linkedin\.com\/in\/ACoAAMe/);
+  assert.equal(account?.publicIdentifier, "", "member-id URLs are not vanity names");
+
+  // Without a viewer URN the SELF marker decides; with a wrong one nobody matches.
+  assert.equal(inboxViewerAccount(raw, "")?.name, "Me Myself");
+  assert.equal(inboxViewerAccount(raw, "urn:li:fsd_profile:NOBODY"), null);
+  // Picture from another host is dropped.
+  const evil = JSON.parse(JSON.stringify(raw));
+  evil.data.messengerConversationsBySyncToken.elements[0].conversationParticipants[1].participantType.member.profilePicture.rootUrl = "https://evil.example/";
+  assert.equal(inboxViewerAccount(evil, viewer)?.pictureUrl, "");
 });

@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { ownerFields } from "./accountScope";
 import dotenv from "dotenv";
 import { broadcastSSE } from "./sseEmitter";
 import { shortSessionHash } from "./sessionHash";
@@ -239,18 +240,26 @@ export async function getOrCreateConversation(
 ): Promise<string> {
   const botId = await getBotId(botName);
 
+  const owner = await ownerFields();
   const { data: existing } = await supabase
     .from("conversations")
-    .select("id")
+    .select(owner.account_urn ? "id, account_urn" : "id")
     .eq("bot_id", botId)
     .eq("external_conversation_id", externalId)
     .maybeSingle();
 
-  if (existing) return existing.id;
+  if (existing) {
+    // A pre-separation thread the connected account is now replying in is its own.
+    if (owner.account_urn && !(existing as any).account_urn) {
+      await supabase.from("conversations").update(owner).eq("id", (existing as any).id).is("account_urn", null);
+    }
+    return (existing as any).id;
+  }
 
   const { data: created, error } = await supabase
     .from("conversations")
     .insert({
+      ...owner,
       bot_id: botId,
       external_conversation_id: externalId,
       sender_id: senderId,
@@ -343,6 +352,7 @@ export async function findOrCreateEscalation(
   const { data: created, error } = await supabase
     .from("escalations")
     .insert({
+      ...(await ownerFields()),
       bot_id: botId,
       conversation_id: convId,
       platform: payload.platform,
@@ -486,6 +496,21 @@ export async function saveCronIntervals(intervals: any): Promise<void> {
   await supabase
     .from("bot_settings")
     .upsert({ bot_id: botId, data: merged, updated_at: new Date().toISOString() }, { onConflict: "bot_id" });
+}
+
+/** Shallow-merges keys into a bot's bot_settings.data without dropping others. */
+export async function mergeBotSettings(botName: string, patch: Record<string, unknown>): Promise<void> {
+  const botId = await getBotId(botName);
+  const { data: current } = await supabase
+    .from("bot_settings")
+    .select("data")
+    .eq("bot_id", botId)
+    .maybeSingle();
+  const merged = { ...(current?.data ?? {}), ...patch };
+  const { error } = await supabase
+    .from("bot_settings")
+    .upsert({ bot_id: botId, data: merged, updated_at: new Date().toISOString() }, { onConflict: "bot_id" });
+  if (error) throw new Error(`Supabase settings update failed: ${error.message}`);
 }
 
 // ── Register / process follow-ups ──────────────────────────────────────────────

@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import OpenAI from "openai";
-import { extractVanityName, getLinkedInCookies } from "../lib/linkedin";
+import { getLinkedInCookies } from "../lib/linkedin";
+import { normalizeProfileUrl } from "../lib/linkedinUrls";
 
 const router = Router();
 
@@ -333,10 +334,9 @@ router.post("/stream", async (req: Request, res: Response) => {
       return;
     }
 
-    try {
-      extractVanityName(profileUrl.trim());
-    } catch {
-      res.status(400).json({ error: "Invalid LinkedIn profile URL. Expected: https://linkedin.com/in/username" });
+    const normalized = normalizeProfileUrl(profileUrl);
+    if ("error" in normalized) {
+      res.status(400).json({ error: `${normalized.error}. Expected: https://www.linkedin.com/in/username` });
       return;
     }
 
@@ -374,7 +374,7 @@ router.post("/stream", async (req: Request, res: Response) => {
           "ngrok-skip-browser-warning": "true",
           "User-Agent": "Express-Backend",
         },
-        body: JSON.stringify({ cookieString, profileUrl: profileUrl.trim(), limit }),
+        body: JSON.stringify({ cookieString, profileUrl: normalized.url, limit, ownPostsOnly: true }),
       });
 
       if (!scrapeResponse.ok || !scrapeResponse.body) {
@@ -564,10 +564,9 @@ router.post("/", async (req: Request, res: Response) => {
         return;
       }
 
-      try {
-        extractVanityName(profileUrl.trim());
-      } catch {
-        res.status(400).json({ error: "Invalid LinkedIn profile URL. Expected: https://linkedin.com/in/username" });
+      const normalized = normalizeProfileUrl(profileUrl);
+      if ("error" in normalized) {
+        res.status(400).json({ error: `${normalized.error}. Expected: https://www.linkedin.com/in/username` });
         return;
       }
 
@@ -584,8 +583,9 @@ router.post("/", async (req: Request, res: Response) => {
         },
         body: JSON.stringify({
           cookieString,
-          profileUrl: profileUrl.trim(),
+          profileUrl: normalized.url,
           limit,
+          ownPostsOnly: true,
         }),
       });
 

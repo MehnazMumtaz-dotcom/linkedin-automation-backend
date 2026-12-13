@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
-import { extractVanityName, getLinkedInCookies } from "../lib/linkedin";
+import { getLinkedInCookies } from "../lib/linkedin";
+import { normalizeProfileUrl } from "../lib/linkedinUrls";
 import { isKnownFailedLinkedInSession } from "../lib/sessionState";
 
 const router = Router();
@@ -24,11 +25,9 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    let vanityName: string;
-    try {
-      vanityName = extractVanityName(profileUrl.trim());
-    } catch {
-      res.status(400).json({ error: "Invalid LinkedIn profile URL. Expected: https://linkedin.com/in/username" });
+    const normalized = normalizeProfileUrl(profileUrl);
+    if ("error" in normalized) {
+      res.status(400).json({ error: `${normalized.error}. Expected: https://www.linkedin.com/in/username` });
       return;
     }
 
@@ -42,7 +41,7 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
         "ngrok-skip-browser-warning": "true",
         "User-Agent": "Express-Backend",
       },
-      body: JSON.stringify({ cookieString, profileUrl: profileUrl.trim(), limit }),
+      body: JSON.stringify({ cookieString, profileUrl: normalized.url, limit, includeComments: false, ownPostsOnly: true }),
     });
 
     if (!apiResponse.ok) {
@@ -67,6 +66,7 @@ router.post("/", async (req: Request, res: Response): Promise<void> => {
       profile: result.profile,
       posts: result.posts,
       totalPosts: result.posts.length,
+      postsStatus: result.postsStatus,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Unknown error";
@@ -93,6 +93,11 @@ router.post("/stream", async (req: Request, res: Response): Promise<void> => {
       res.status(400).json({ error: "Please provide a valid LinkedIn profile URL" });
       return;
     }
+    const normalized = normalizeProfileUrl(profileUrl);
+    if ("error" in normalized) {
+      res.status(400).json({ error: `${normalized.error}. Expected: https://www.linkedin.com/in/username` });
+      return;
+    }
 
     const limit = Math.min(Math.max(1, Number(postsLimit) || 10), 50);
     const backendUrl = process.env.PYTHON_BACKEND_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
@@ -106,7 +111,7 @@ router.post("/stream", async (req: Request, res: Response): Promise<void> => {
         "ngrok-skip-browser-warning": "true",
         "User-Agent": "Express-Backend",
       },
-      body: JSON.stringify({ cookieString, profileUrl: profileUrl.trim(), limit }),
+      body: JSON.stringify({ cookieString, profileUrl: normalized.url, limit, includeComments: false, ownPostsOnly: true }),
     });
 
     if (!apiResponse.ok || !apiResponse.body) {

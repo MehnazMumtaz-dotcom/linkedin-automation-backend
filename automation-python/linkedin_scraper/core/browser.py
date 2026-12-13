@@ -6,7 +6,7 @@ import logging
 import random
 import traceback
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Playwright
 
 from .exceptions import NetworkError
@@ -59,6 +59,7 @@ class BrowserManager:
         device_scale_factor: float = 1,
         platform: str = "Win32",
         reuse_key: Optional[str] = None,
+        extra_args: Optional[List[str]] = None,
         **launch_options: Any
     ):
         """
@@ -88,6 +89,7 @@ class BrowserManager:
         self.reuse_key = reuse_key
         self.reused = False
         self.launch_options = launch_options
+        self.extra_args = list(extra_args or [])
         
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
@@ -143,6 +145,7 @@ class BrowserManager:
                 "--disable-sync",
                 "--hide-crash-restore-bubble",
                 f"--window-size={self.viewport['width']},{self.viewport['height']}",
+                *self.extra_args,
             ]
 
             self._browser = await self._playwright.chromium.launch(

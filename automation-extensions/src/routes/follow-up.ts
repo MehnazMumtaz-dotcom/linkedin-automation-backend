@@ -2,17 +2,11 @@ import { Router, Request, Response } from "express";
 import { supabase, getBotId, toCamel } from "../lib/supabase";
 import { DEFAULT_BOT, isSuiteBot } from "../lib/suite";
 import { broadcastSSE } from "../lib/sseEmitter";
+import { listScope, scopeMessage } from "../lib/accountScope";
+
+import { FOLLOWUP_HOURS, MAX_FOLLOWUPS, applyFollowUpSent, buildFollowUpMessage, computeNextScheduledAt, isLinkedInMessageTarget } from "../lib/followUps";
 
 const router = Router();
-
-const FOLLOWUP_HOURS = [2 / 60, 5 / 60, 10 / 60, 20 / 60, 30 / 60];
-
-function computeNextScheduledAt(_sentAt: string, followUpsSent: number, customDelay?: number): string | null {
-  const followUpNumber = followUpsSent + 1;
-  if (followUpNumber > 5) return null;
-  const waitHours = customDelay ?? FOLLOWUP_HOURS[followUpsSent] ?? 24;
-  return new Date(Date.now() + waitHours * 3_600_000).toISOString();
-}
 
 // Helper: convert Supabase snake_case row → camelCase for frontend
 function mapRecord(row: any, botName: string): any {
@@ -47,7 +41,14 @@ router.get("/", async (req: Request, res: Response) => {
     const userId  = req.query.userId  as string | undefined;
     const limit   = parseInt((req.query.limit as string) || "100");
 
-    let q = supabase.from("follow_up_records").select("*, bots(name)").order("created_at", { ascending: false }).limit(limit);
+    // Only the connected LinkedIn account's follow-ups.
+    const scope = await listScope();
+    if (scope.mode !== "account") {
+      return res.json({ success: true, records: [], scope: scope.reason,
+        stats: { active: 0, repliedToday: 0, overdue: 0, paused: 0 },
+        counts: { all: 0, active: 0, paused: 0, stopped: 0, completed: 0, replied: 0 } });
+    }
+    let q = supabase.from("follow_up_records").select("*, bots(name)").eq("account_urn", scope.urn).order("created_at", { ascending: false }).limit(limit);
 
     if (botName) {
       const botId = await getBotId(botName);
@@ -62,7 +63,7 @@ router.get("/", async (req: Request, res: Response) => {
     const records = (rows ?? []).map((r: any) => mapRecord(r, r.bots?.name ?? botName ?? ""));
 
     // Counts
-    let cq = supabase.from("follow_up_records").select("status, reply_received_at");
+    let cq = supabase.from("follow_up_records").select("status, reply_received_at").eq("account_urn", scope.urn);
     if (botName) {
       const botId = await getBotId(botName);
       cq = (cq as any).eq("bot_id", botId);
@@ -102,12 +103,16 @@ router.post("/", async (req: Request, res: Response) => {
     if (!isSuiteBot(botName)) return res.status(400).json({ error: `Unsupported bot: ${botName}` });
 
     const botId = await getBotId(botName);
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.status(409).json({ error: scopeMessage(scope.reason) });
+    const owner = { account_urn: scope.urn };
 
     // Check duplicate active/paused
     const { data: existing } = await supabase
       .from("follow_up_records")
       .select("id")
       .eq("bot_id", botId)
+      .eq("account_urn", owner.account_urn)
       .eq("user_id", userId)
       .in("status", ["active", "paused"])
       .single();
@@ -130,6 +135,7 @@ router.post("/", async (req: Request, res: Response) => {
     const { data: created, error } = await supabase
       .from("follow_up_records")
       .insert({
+        ...owner,
         bot_id: botId,
         user_id: userId,
         user_name: userName,
@@ -158,7 +164,9 @@ router.patch("/", async (req: Request, res: Response) => {
     const { id, action, notes } = req.body;
     if (!id || !action) return res.status(400).json({ error: "id and action are required." });
 
-    const { data: row } = await supabase.from("follow_up_records").select("*, bots(name)").eq("id", id).single();
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.status(409).json({ error: scopeMessage(scope.reason) });
+    const { data: row } = await supabase.from("follow_up_records").select("*, bots(name)").eq("id", id).eq("account_urn", scope.urn).maybeSingle();
     if (!row) return res.status(404).json({ error: "Record not found." });
 
     const now = new Date().toISOString();
@@ -214,7 +222,7 @@ router.patch("/", async (req: Request, res: Response) => {
         return res.status(400).json({ error: `Unknown action: ${action}` });
     }
 
-    await supabase.from("follow_up_records").update(update).eq("id", id);
+    await supabase.from("follow_up_records").update(update).eq("id", id).eq("account_urn", scope.urn);
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" });
@@ -227,6 +235,8 @@ router.delete("/", async (req: Request, res: Response) => {
     const id      = req.query.id as string;
     const botName = req.query.botName as string;
     const deleteAllResolved = req.query.deleteAllResolved === "true";
+    const scope = await listScope();
+    if (scope.mode !== "account") return res.status(409).json({ error: scopeMessage(scope.reason) });
 
     if (deleteAllResolved && botName) {
       const botId = await getBotId(botName);
@@ -234,13 +244,14 @@ router.delete("/", async (req: Request, res: Response) => {
         .from("follow_up_records")
         .delete()
         .eq("bot_id", botId)
+        .eq("account_urn", scope.urn)
         .in("status", ["replied", "completed", "stopped"])
         .select("id");
       return res.json({ success: true, count: deleted?.length ?? 0 });
     }
 
     if (!id) return res.status(400).json({ error: "id is required." });
-    await supabase.from("follow_up_records").delete().eq("id", id);
+    await supabase.from("follow_up_records").delete().eq("id", id).eq("account_urn", scope.urn);
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" });
@@ -370,24 +381,17 @@ router.post("/templates", async (req: Request, res: Response) => {
 });
 
 // ── Manual dispatch (/api/follow-up/cron) ─────────────────────────────────────
-// Cindy's scheduled follow-ups are processed inside the Python Playwright engine
-// on every inbox tick. These actions let a human trigger that work on demand:
-//   run-now     → trigger one Cindy tick (inbox check + all due follow-ups)
+//   run-now     → process due follow-ups now
 //   manual-send → send the next follow-up for one record immediately
+//   manual-sent → (extension engine) record that the browser delivered it
+//
+// With the default Chrome-extension engine the server never talks to LinkedIn:
+// "manual-send" only prepares the text and the dashboard sends it through the
+// extension, then confirms with "manual-sent". "run-now" tells the dashboard to
+// ask the extension for an immediate Cindy run (inbox + due follow-ups).
+// With CINDY_ENGINE=python both actions are handled by the Python engine.
 
-const MAX_FOLLOWUPS = 5;
-
-const DEFAULT_FOLLOWUP_TEMPLATES: Record<number, string> = {
-  1: "Hi {{user_name}}, just a friendly reminder about my previous message. Would love to hear your thoughts!",
-  2: "Hi {{user_name}}, following up again — I wanted to make sure my message didn't get lost. Looking forward to connecting!",
-  3: "Hi {{user_name}}, reaching out one more time. I sent a message {{days_waiting}} day(s) ago and haven't heard back. Happy to help whenever you're ready!",
-  4: "Hi {{user_name}}, I know you're busy — just wanted to check in once more. Feel free to reach out anytime.",
-  5: "Hi {{user_name}}, this will be my last follow-up. If you ever want to reconnect, don't hesitate to reach out. Wishing you all the best!",
-};
-
-function renderTemplate(text: string, vars: Record<string, string>): string {
-  return text.replace(/\{\{(\w+)\}\}/g, (m, k) => (k in vars ? vars[k] : m));
-}
+const pythonEngine = (): boolean => process.env.CINDY_ENGINE === "python";
 
 function getPythonBase(): string {
   return (process.env.PYTHON_BACKEND_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -403,25 +407,40 @@ async function callCindyEngine(body: Record<string, unknown>, timeoutMs: number)
   return r.json();
 }
 
+async function loadSendableRecord(recordId: unknown): Promise<{ row: any; followUpNumber: number } | { status: number; error: string }> {
+  if (!recordId) return { status: 400, error: "recordId is required." };
+  const scope = await listScope();
+  if (scope.mode !== "account") return { status: 409, error: scopeMessage(scope.reason) };
+  const { data: row } = await supabase.from("follow_up_records").select("*").eq("id", recordId).eq("account_urn", scope.urn).maybeSingle();
+  if (!row) return { status: 404, error: "Record not found for this LinkedIn account." };
+  if (row.status === "replied") return { status: 409, error: "Prospect already replied — follow-ups are stopped." };
+  const followUpNumber = (row.follow_ups_sent ?? 0) + 1;
+  if (followUpNumber > MAX_FOLLOWUPS) return { status: 409, error: `All ${MAX_FOLLOWUPS} follow-ups have already been sent.` };
+  return { row, followUpNumber };
+}
+
 router.post("/cron", async (req: Request, res: Response) => {
   const { action, botName: requested, recordId, customMessage } = req.body ?? {};
-  if (process.env.CINDY_ENGINE !== "python") {
-    return res.status(409).json({ success: false, error: "Follow-up dispatch is disabled while the Chrome extension relay is the Cindy engine." });
-  }
   try {
     if (action === "run-now") {
       const botName = isSuiteBot(requested) ? requested : DEFAULT_BOT;
       const botId = await getBotId(botName);
+      const scope = await listScope();
+      if (scope.mode !== "account") return res.json({ success: true, due: 0, requiresRelay: !pythonEngine() });
       const { data: due } = await supabase
         .from("follow_up_records")
         .select("id")
         .eq("bot_id", botId)
+        .eq("account_urn", scope.urn)
         .eq("status", "active")
         .eq("reply_received", false)
         .lte("next_followup_scheduled_at", new Date().toISOString());
-
-      await callCindyEngine({ action: "tick" }, 15000);
       const n = due?.length ?? 0;
+
+      if (!pythonEngine()) {
+        return res.json({ success: true, due: n, requiresRelay: true });
+      }
+      await callCindyEngine({ action: "tick" }, 15000);
       return res.json({
         success: true,
         due: n,
@@ -432,33 +451,18 @@ router.post("/cron", async (req: Request, res: Response) => {
     }
 
     if (action === "manual-send") {
-      if (!recordId) return res.status(400).json({ success: false, error: "recordId is required." });
+      const loaded = await loadSendableRecord(recordId);
+      if ("error" in loaded) return res.status(loaded.status).json({ success: false, error: loaded.error });
+      const { row, followUpNumber } = loaded;
+      const messageText = await buildFollowUpMessage(row, followUpNumber, customMessage);
 
-      const { data: row } = await supabase.from("follow_up_records").select("*").eq("id", recordId).maybeSingle();
-      if (!row) return res.status(404).json({ success: false, error: "Record not found." });
-      if (row.status === "replied") return res.status(409).json({ success: false, error: "Prospect already replied — follow-ups are stopped." });
-
-      const followUpNumber = (row.follow_ups_sent ?? 0) + 1;
-      if (followUpNumber > MAX_FOLLOWUPS) {
-        return res.status(409).json({ success: false, error: `All ${MAX_FOLLOWUPS} follow-ups have already been sent.` });
+      if (!pythonEngine()) {
+        if (!isLinkedInMessageTarget(row.user_id)) {
+          return res.status(422).json({ success: false, error: "This record has no LinkedIn conversation attached, so it cannot be messaged automatically." });
+        }
+        // The dashboard sends it through the extension, then calls manual-sent.
+        return res.json({ success: true, requiresRelay: true, recordId: row.id, target: row.user_id, messageText, followUpNumber, userName: row.user_name || "prospect" });
       }
-
-      let template = typeof customMessage === "string" ? customMessage.trim() : "";
-      if (!template) {
-        const { data: tmpl } = await supabase
-          .from("follow_up_templates")
-          .select("message_text")
-          .eq("bot_id", row.bot_id)
-          .eq("follow_up_number", followUpNumber)
-          .maybeSingle();
-        template = tmpl?.message_text || DEFAULT_FOLLOWUP_TEMPLATES[followUpNumber] || "Hi {{user_name}}, just following up!";
-      }
-      const sentAt = row.original_message_sent_at ? new Date(row.original_message_sent_at).getTime() : Date.now();
-      const messageText = renderTemplate(template, {
-        user_name: row.user_name || "there",
-        original_message: row.original_message_text || "",
-        days_waiting: String(Math.max(0, Math.floor((Date.now() - sentAt) / 86_400_000))),
-      });
 
       // Playwright warm-up + send can take a while
       const result = await callCindyEngine(
@@ -468,26 +472,20 @@ router.post("/cron", async (req: Request, res: Response) => {
       if (!result?.sent) {
         return res.json({ success: false, error: result?.error || "LinkedIn rejected the follow-up (session may be expired)." });
       }
+      const { isLast } = await applyFollowUpSent(row, followUpNumber);
+      broadcastSSE("followup-sent", { botId: DEFAULT_BOT, userName: row.user_name, followUpNumber, isFinal: isLast });
+      return res.json({ success: true, followUpNumber, message: `Follow-up #${followUpNumber} sent to ${row.user_name || "prospect"}.` });
+    }
 
-      const now = new Date().toISOString();
-      const isLast = followUpNumber >= MAX_FOLLOWUPS;
-      const { data: nextTmpl } = isLast
-        ? { data: null }
-        : await supabase
-            .from("follow_up_templates")
-            .select("delay_in_hours")
-            .eq("bot_id", row.bot_id)
-            .eq("follow_up_number", followUpNumber + 1)
-            .maybeSingle();
-
-      await supabase.from("follow_up_records").update({
-        follow_ups_sent: followUpNumber,
-        last_followup_sent_at: now,
-        next_followup_scheduled_at: isLast ? now : computeNextScheduledAt(now, followUpNumber, nextTmpl?.delay_in_hours ?? undefined),
-        status: isLast ? "completed" : "active",
-        updated_at: now,
-      }).eq("id", row.id);
-
+    if (action === "manual-sent") {
+      const loaded = await loadSendableRecord(recordId);
+      if ("error" in loaded) return res.status(loaded.status).json({ success: false, error: loaded.error });
+      const { row, followUpNumber } = loaded;
+      // Idempotent: a repeated confirmation for an already-recorded send is ignored.
+      if (Number(req.body?.followUpNumber) !== followUpNumber) {
+        return res.json({ success: true, duplicate: true, followUpNumber: row.follow_ups_sent ?? 0 });
+      }
+      const { isLast } = await applyFollowUpSent(row, followUpNumber);
       broadcastSSE("followup-sent", { botId: DEFAULT_BOT, userName: row.user_name, followUpNumber, isFinal: isLast });
       return res.json({ success: true, followUpNumber, message: `Follow-up #${followUpNumber} sent to ${row.user_name || "prospect"}.` });
     }

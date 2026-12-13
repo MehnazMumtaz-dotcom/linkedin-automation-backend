@@ -14,6 +14,29 @@ from .base import BaseScraper
 
 logger = logging.getLogger(__name__)
 
+# One post in the 2026 activity feed. Most cards carry no permalink at all, so the
+# card itself (not a link inside it) is what identifies "a post is here".
+POST_CARD_SELECTOR = '[role="listitem"][componentkey^="update-card-focus"]'
+
+# Everything that counts as "one loaded item" on an activity page.
+FEED_ITEM_SELECTOR = (
+    POST_CARD_SELECTOR
+    + ', a[href*="/feed/update/urn"]'
+    + ', [componentkey^="CommentComponentReference_urn:li:comment"]'
+)
+
+_POST_URN_RE = re.compile(r'urn:li:(activity|ugcPost|share):(\d{5,})')
+
+
+def build_post_url(urn: Optional[str]) -> str:
+    """Permalink for a post URN, or "" when there is no usable URN.
+
+    The URN type must be kept: activity, ugcPost and share ids are separate number
+    spaces, so relabelling a ugcPost id as an activity gives "Post not found".
+    """
+    m = _POST_URN_RE.search(urn or "")
+    return f"https://www.linkedin.com/feed/update/{m.group(0)}/" if m else ""
+
 
 class PersonPostsScraper(BaseScraper):
     """
@@ -29,8 +52,28 @@ class PersonPostsScraper(BaseScraper):
             posts = await scraper.scrape("https://linkedin.com/in/username/", limit=10)
     """
     
-    def __init__(self, page: Page, callback: Optional[ProgressCallback] = None):
+    def __init__(self, page: Page, callback: Optional[ProgressCallback] = None, own_posts_only: bool = False):
+        """own_posts_only: skip other people's posts that this person merely reposted."""
         super().__init__(page, callback or SilentCallback())
+        self.own_posts_only = own_posts_only
+        self.skipped_reposts = set()
+        # Why the last scrape stopped: "limit", "end" (no more posts) or "cap".
+        self.stop_reason = ""
+        self._pages_pending = 0
+        self._pages_finished = 0
+
+    @staticmethod
+    def _is_pagination(request) -> bool:
+        return request.url.split('?')[0].endswith('/actions/pagination')
+
+    def _on_request(self, request) -> None:
+        if self._is_pagination(request):
+            self._pages_pending += 1
+
+    def _on_request_done(self, request) -> None:
+        if self._is_pagination(request):
+            self._pages_pending = max(0, self._pages_pending - 1)
+            self._pages_finished += 1
     
     async def scrape(self, profile_url: str, limit: int = 10, activity_type: str = "all", on_progress=None) -> List[Post]:
         """
@@ -55,23 +98,36 @@ class PersonPostsScraper(BaseScraper):
         profile_vanity = vanity_match.group(1).strip('/').lower() if vanity_match else ""
         logger.info(f"Profile vanity for filtering: '{profile_vanity}'")
         
-        # Build the activity/posts URL
-        activity_url = self._build_activity_url(profile_url, activity_type)
-        await self.navigate_and_wait(activity_url)
-        await self.callback.on_progress("Navigated to activity page", 10)
-        if on_progress:
-            await on_progress("posts_nav", "Activity page loaded", 15)
+        # Follow LinkedIn's "next page" requests: each can be several MB, so a slow one
+        # must not be mistaken for the end of the feed.
+        self.stop_reason = ""
+        self.skipped_reposts = set()
+        self._pages_pending = self._pages_finished = 0
+        listeners = (("request", self._on_request), ("requestfinished", self._on_request_done),
+                     ("requestfailed", self._on_request_done))
+        for event, handler in listeners:
+            self.page.on(event, handler)
+        try:
+            # Build the activity/posts URL
+            activity_url = self._build_activity_url(profile_url, activity_type)
+            await self.navigate_and_wait(activity_url)
+            await self.callback.on_progress("Navigated to activity page", 10)
+            if on_progress:
+                await on_progress("posts_nav", "Activity page loaded", 15)
         
-        await self.check_rate_limit()
+            await self.check_rate_limit()
         
-        # Wait for posts to load
-        await self._wait_for_posts_to_load(on_progress=on_progress)
-        await self.callback.on_progress("Posts loaded", 20)
+            # Wait for posts to load
+            await self._wait_for_posts_to_load(on_progress=on_progress)
+            await self.callback.on_progress("Posts loaded", 20)
         
-        # Scrape posts with scrolling
-        # For comments, the post author is someone else — disable author filtering
-        filter_vanity = profile_vanity if activity_type != "comments" else ""
-        posts = await self._scrape_posts(limit, profile_vanity=filter_vanity, on_progress=on_progress)
+            # Scrape posts with scrolling
+            # For comments, the post author is someone else — disable author filtering
+            filter_vanity = profile_vanity if activity_type != "comments" else ""
+            posts = await self._scrape_posts(limit, profile_vanity=filter_vanity, on_progress=on_progress)
+        finally:
+            for event, handler in listeners:
+                self.page.remove_listener(event, handler)
         await self.callback.on_progress(f"Scraped {len(posts)} items", 100)
         await self.callback.on_complete("person_posts", posts)
         
@@ -106,6 +162,24 @@ class PersonPostsScraper(BaseScraper):
         # Log current URL for debugging
         current_url = self.page.url
         print(f"[posts-debug] Current URL after nav: {current_url}", file=sys.stderr)
+
+        # Fast path: poll cheap selectors (never serialise the whole DOM — activity
+        # pages are 10-35 MB and innerHTML alone took tens of seconds).
+        quick_js = """() => !!document.querySelector(
+            '[componentkey^="update-card-focus"], ' +
+            'a[href*="/feed/update/urn"], [componentkey^="CommentComponentReference_urn:li:comment"], ' +
+            '[data-urn*="urn:li:activity"], .feed-shared-update-v2, .occludable-update')"""
+        for _ in range(16):
+            try:
+                if await self.page.evaluate(quick_js):
+                    print("[posts-debug] Posts present (fast check)", file=sys.stderr)
+                    if on_progress:
+                        await on_progress("posts_found", "Posts detected", 35)
+                    await self.page.wait_for_timeout(random.randint(300, 700))
+                    return
+            except Exception:
+                pass
+            await self.page.wait_for_timeout(500)
 
         # Shortened initial wait for dynamic content (1.5 - 3s)
         await self.page.wait_for_timeout(random.randint(1500, 3000))
@@ -171,46 +245,61 @@ class PersonPostsScraper(BaseScraper):
     async def _scrape_posts(self, limit: int, profile_vanity: str = "", on_progress=None) -> List[Post]:
         """Scrape posts with scrolling to load more."""
         posts: List[Post] = []
-        scroll_count = 0
-        max_scrolls = (limit // 3) + 4  # Slightly tighter cap
-        prev_count = 0
+        index_by_key = {}  # card key / URN -> position in posts
+        # Safety net only; the normal exits are "limit reached" and "feed ended".
+        max_rounds = limit + 10
         stall_count = 0
-        
-        while len(posts) < limit and scroll_count < max_scrolls:
-            # Click all "...more" buttons to expand full post text
-            await self._click_all_see_more_buttons()
-            
-            new_posts = await self._extract_posts_from_page(profile_vanity=profile_vanity)
-            
-            for post in new_posts:
-                if post.urn and not any(p.urn == post.urn for p in posts):
+        pages_seen = 0  # next-page answers received before the last time the list grew
+        self.stop_reason = "cap"
+
+        for round_no in range(1, max_rounds + 1):
+            # Click all "...more" buttons to expand full post text. The 2026 layout
+            # already carries the full text in [data-testid="expandable-text-box"].
+            if not await self.page.locator('[data-testid="expandable-text-box"]').count():
+                await self._click_all_see_more_buttons()
+
+            # Skipped reposts count as progress too: the feed is still growing.
+            before = len(posts) + len(self.skipped_reposts)
+            pages_now = self._pages_finished
+            for post in await self._extract_posts_from_page(profile_vanity=profile_vanity):
+                keys = [k for k in (post.card_key, post.urn) if k]
+                known = next((index_by_key[k] for k in keys if k in index_by_key), None)
+                if known is None:
+                    if not keys or len(posts) >= limit:
+                        continue
+                    known = len(posts)
                     posts.append(post)
-                    if len(posts) >= limit:
-                        break
-            
-            # Report progress
+                elif post.urn and not posts[known].urn:
+                    posts[known] = post  # the card's link became available after a later render
+                for k in keys:
+                    index_by_key[k] = known
+
             if on_progress:
                 pct = min(90, 35 + int((len(posts) / max(limit, 1)) * 55))
                 await on_progress("posts_scraping", f"Extracted {len(posts)}/{limit} posts", pct)
-            print(f"[posts-progress] {len(posts)}/{limit} posts scraped (scroll {scroll_count+1}/{max_scrolls})", file=sys.stderr)
-            
-            # Early exit if no new posts found after scrolling (stalled)
-            if len(posts) == prev_count:
-                stall_count += 1
-                if stall_count >= 2:
-                    print(f"[posts-progress] No new posts after {stall_count} scrolls, stopping early", file=sys.stderr)
-                    break
-            else:
+            print(f"[posts-progress] {len(posts)}/{limit} posts scraped (round {round_no}/{max_rounds})", file=sys.stderr)
+
+            if len(posts) >= limit:
+                self.stop_reason = "limit"
+                break
+
+            if len(posts) + len(self.skipped_reposts) > before:
                 stall_count = 0
-            prev_count = len(posts)
-            
-            if len(posts) < limit:
-                await self._scroll_for_more_posts()
-                scroll_count += 1
-                logger.debug(f"Scroll {scroll_count}/{max_scrolls}, posts so far: {len(posts)}")
-        
-        return posts[:limit]
-    
+                pages_seen = pages_now
+            elif round_no > 1:
+                stall_count += 1
+                # LinkedIn answering a next-page request with nothing new means the feed
+                # ended; without such an answer, be more patient before giving up.
+                answered = self._pages_finished > pages_seen
+                if stall_count >= (2 if answered else 4):
+                    print(f"[posts-progress] No new posts after {stall_count} scrolls — end of feed", file=sys.stderr)
+                    self.stop_reason = "end"
+                    break
+
+            await self._scroll_for_more_posts()
+
+        return posts
+
     async def _click_all_see_more_buttons(self) -> None:
         """Click all '...more' / 'see more' buttons on the page to expand truncated posts.
         Optimized: reduced cap from 30 to 15, tighter delays."""
@@ -290,8 +379,10 @@ class PersonPostsScraper(BaseScraper):
             };
 
             if (!targetUrn) {
-                const currentUrl = window.location.href;
-                const urlMatch = currentUrl.match(/activity:(\\d{5,})/) ||
+                const currentUrl = decodeURIComponent(window.location.href);
+                const typed = currentUrl.match(/(activity|ugcPost|share)[:-](\\d{5,})/);
+                if (typed) targetUrn = 'urn:li:' + typed[1] + ':' + typed[2];
+                const urlMatch = typed ? null : currentUrl.match(/activity:(\\d{5,})/) ||
                                  currentUrl.match(/posts\\/[^-]*-(\\d{5,})/) ||
                                  currentUrl.match(/(\\d{18,})/);
                 if (urlMatch) targetUrn = 'urn:li:activity:' + urlMatch[1];
@@ -560,6 +651,239 @@ class PersonPostsScraper(BaseScraper):
                 }
             }
 
+            // == Strategy 0: LinkedIn's 2026 server-driven layout ==
+            // Class names are obfuscated and data-urn is gone. Each post card holds
+            // exactly one "/feed/update/urn:li:activity:N" link and its body lives in
+            // [data-testid="expandable-text-box"] (full text is already in the DOM).
+            debug.s0_links = 0; debug.s0_added = 0; debug.sc_found = 0; debug.sc_added = 0;
+            const commentsPage = window.location.href.match(/\\/in\\/([^/?#]+)\\/recent-activity\\/comments/);
+            if (commentsPage) {
+                // == Strategy C: the person's own comments (2026 layout) ==
+                // Each comment is [componentkey^="CommentComponentReference_urn:li:comment:..."];
+                // the first /in/ link inside it is the comment author.
+                const me = decodeURIComponent(commentsPage[1]).toLowerCase();
+                const comps = [...document.querySelectorAll('[componentkey^="CommentComponentReference_urn:li:comment"]')];
+                debug.sc_found = comps.length;
+                for (const comp of comps) {
+                    const urn = (comp.getAttribute('componentkey') || '').replace('CommentComponentReference_', '');
+                    if (!urn || seenUrns.has(urn)) continue;
+                    const author = comp.querySelector('a[href*="/in/"]');
+                    const ah = author ? (author.getAttribute('href') || '').toLowerCase() : '';
+                    if (!ah.includes('/in/' + me)) { debug.rejected_author++; continue; }
+                    // The comment's own text box (not one from a nested reply component).
+                    const box = [...comp.querySelectorAll('[data-testid="expandable-text-box"]')]
+                        .find(b => b.closest('[componentkey^="CommentComponentReference_urn:li:comment"]') === comp);
+                    const text = box ? (box.innerText || box.textContent || '').trim() : '';
+                    if (!text) { debug.rejected_no_text++; continue; }
+                    seenUrns.add(urn);
+                    let timeText = '';
+                    const w = document.createTreeWalker(comp, NodeFilter.SHOW_TEXT);
+                    let n;
+                    while ((n = w.nextNode())) {
+                        const t = (n.textContent || '').trim();
+                        if (/^\\d+\\s*(?:mo|yr|[smhdwy])\\b/i.test(t)) { timeText = t; break; }
+                    }
+                    posts.push({ urn, text: text.substring(0, 5000), timeText, reactions: '', comments: '', reposts: '', images: [], videoUrl: null, articleUrl: null });
+                    debug.sc_added++;
+                }
+            }
+            if (!commentsPage) {
+                const POST_LINK = 'a[href*="/feed/update/urn"], a[href*="/feed/update/urn%3A"]';
+                const idOf = (a) => {
+                    let h = a.getAttribute('href') || '';
+                    try { h = decodeURIComponent(h); } catch (e) {}
+                    const m = h.match(/urn:li:(activity|ugcPost|share):(\\d{5,})/);
+                    return m ? m : null;
+                };
+                const distinctIds = (root) => {
+                    const s = new Set();
+                    root.querySelectorAll(POST_LINK).forEach(a => { const m = idOf(a); if (m) s.add(m[2]); });
+                    return s.size;
+                };
+                const leafTexts = (root) => {
+                    const out = [];
+                    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                    let n;
+                    while ((n = w.nextNode())) {
+                        const t = (n.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (t && t.length < 80) out.push(t);
+                    }
+                    return out;
+                };
+                const num = (s) => {
+                    if (!s) return '';
+                    const m = s.replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)\\s*([KkMm])?/);
+                    if (!m) return '';
+                    let n = parseFloat(m[1]);
+                    if (m[2]) n *= (m[2].toLowerCase() === 'k' ? 1000 : 1000000);
+                    return String(Math.round(n));
+                };
+                // LinkedIn's own id for a card, from the data React rendered it with: the
+                // "update served" tracking record. The outermost record is the card itself.
+                const bytesToText = (c) => {
+                    if (!c) return '';
+                    if (typeof c === 'string') return c;
+                    const d = c.data || c;
+                    return Array.from(Array.isArray(d) ? d : Object.values(d), x => String.fromCharCode(x)).join('');
+                };
+                const urnFromReact = (card) => {
+                    const fk = Object.keys(card).find(k => k.startsWith('__reactFiber$'));
+                    if (!fk || !card[fk]) return '';
+                    let level = [card[fk].child], visited = 0;
+                    while (level.length && visited < 20000) {
+                        const next = [];
+                        for (let f of level) {
+                            for (; f; f = f.sibling) {
+                                visited++;
+                                const p = f.memoizedProps;
+                                if (p && typeof p === 'object') {
+                                    const scope = p.trackingScope || (p.viewTrackingSpecs && p.viewTrackingSpecs.trackingScope);
+                                    for (const t of (Array.isArray(scope) ? scope : [])) {
+                                        let txt = '';
+                                        try { txt = bytesToText(t && t.breadcrumb && t.breadcrumb.content); } catch (e) {}
+                                        const m = txt.match(/"updateUrn":"(urn:li:(?:activity|ugcPost|share):\\d{5,})"/);
+                                        if (m) return m[1];
+                                    }
+                                }
+                                if (f.child) next.push(f.child);
+                            }
+                        }
+                        level = next;
+                    }
+                    return '';
+                };
+                // Permalink fallback. Two different posts linked in one card is ambiguous: no link.
+                const urnFromLinks = (card) => {
+                    const ids = new Set([...card.querySelectorAll(POST_LINK)].map(idOf).filter(Boolean).map(m => m[0]));
+                    return ids.size === 1 ? [...ids][0] : '';
+                };
+
+                const CARD_KEY = 'update-card-focus';
+                let cards = [...document.querySelectorAll('[role="listitem"][componentkey^="' + CARD_KEY + '"]')];
+                debug.cards = cards.length;
+                debug.no_urn = 0;
+                const links = [...document.querySelectorAll(POST_LINK)];
+                debug.s0_links = links.length;
+                if (!cards.length) {
+                    // Layout without card markers: grow each permalink to its own card, never
+                    // past the point where a second post (or the page shell) is included.
+                    const MENU = '[aria-label^="Open control menu for post"]';
+                    cards = [...new Set(links.filter(idOf).map(link => {
+                        let card = link;
+                        while (card.parentElement && !['BODY', 'MAIN'].includes(card.parentElement.tagName) &&
+                               distinctIds(card.parentElement) <= 1 &&
+                               card.parentElement.querySelectorAll(MENU).length <= 1) {
+                            card = card.parentElement;
+                        }
+                        return card;
+                    }))];
+                }
+                const dec = (v) => { try { return decodeURIComponent(v).toLowerCase(); } catch (e) { return v.toLowerCase(); } };
+                const landed = window.location.pathname.match(/\\/in\\/([^/]+)/);
+                // The page's own name too: LinkedIn redirects old profile names to the new one.
+                const owners = [profileVanity, landed && landed[1]].filter(Boolean).map(v => '/in/' + dec(v));
+                for (const card of cards) {
+                    const cardKey = (card.getAttribute('componentkey') || '').startsWith(CARD_KEY)
+                        ? card.getAttribute('componentkey').slice(CARD_KEY.length).replace(/FeedType_.*$/, '') : '';
+                    const urn = urnFromReact(card) || urnFromLinks(card);
+                    if (urn && seenUrns.has(urn)) continue;
+                    if (!urn && !cardKey) continue;
+
+                    const box = [...card.querySelectorAll('[data-testid="expandable-text-box"]')]
+                        .find(b => !b.closest('[componentkey^="CommentComponentReference_"]'));
+                    let text = box ? ((box.innerText || box.textContent || '').trim()) : '';
+                    if (!text && cardKey) {
+                        // Posts without a caption (certificate, shared link): use the attachment's title.
+                        text = [...card.querySelectorAll('a[href]')]
+                            .filter(a => !/\\/in\\/|\\/company\\//.test(a.getAttribute('href')) && !a.hasAttribute('aria-label') && !a.hasAttribute('aria-labelledby'))
+                            .map(a => (a.innerText || '').trim().split('\\n')[0])
+                            .find(t => t.length > 5) || '';
+                    }
+                    if (!text && !cardKey) { debug.rejected_no_text++; continue; }
+
+                    if (profileVanity) {
+                        const inLinks = [...card.querySelectorAll('a[href*="/in/"]')].map(a => dec(a.getAttribute('href') || '') + '/');
+                        if (inLinks.length && !inLinks.some(h => owners.some(o => h.includes(o + '/') || h.includes(o + '?')))) {
+                            debug.rejected_author++;
+                            continue;
+                        }
+                    }
+                    if (urn) seenUrns.add(urn); else debug.no_urn++;
+
+                    // A plain repost names the original author above the text. Someone quoted or
+                    // mentioned in the person's own post only appears inside or below the text.
+                    let isRepost = false;
+                    if (owners.length) {
+                        const isOwner = (a) => { const h = dec(a.getAttribute('href') || '') + '/'; return owners.some(o => h.includes(o + '/') || h.includes(o + '?')); };
+                        const actors = [...card.querySelectorAll('a[href*="/in/"], a[href*="/company/"], a[href*="/school/"], a[href*="/showcase/"]')];
+                        if (box) {
+                            isRepost = actors.some(a => !isOwner(a) && !!(a.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING));
+                        } else {
+                            // No text to compare with: the post menu is labelled with the author's name.
+                            const menu = card.querySelector('[aria-label^="Open control menu for post by "]');
+                            const name = menu ? menu.getAttribute('aria-label').replace('Open control menu for post by ', '').trim() : '';
+                            isRepost = !!name && !actors.some(a => isOwner(a) && (a.innerText || '').trim().startsWith(name));
+                        }
+                    }
+
+                    const leaves = leafTexts(card);
+                    const timeText = leaves.find(t => /^\\d+\\s*(?:mo|yr|[smhdwy])\\b/i.test(t)) || '';
+                    const pick = (re) => { const t = leaves.find(x => re.test(x)); return t ? num(t) : ''; };
+                    let comments = pick(/^[\\d,.]+[KkMm]?\\s+comments?$/i);
+                    let reposts = pick(/^[\\d,.]+[KkMm]?\\s+reposts?$/i);
+                    let reactions = pick(/^[\\d,.]+[KkMm]?\\s+reactions?$/i);
+                    // Newer variant: bare numbers inside the Reaction / Comment / Repost buttons.
+                    {
+                        const w2 = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+                        let tn;
+                        while ((tn = w2.nextNode())) {
+                            const t = (tn.textContent || '').trim();
+                            if (!/^[\\d,.]+[KkMm]?$/.test(t)) continue;
+                            const lab = ((tn.parentElement && tn.parentElement.closest('[aria-label]')) || { getAttribute: () => '' }).getAttribute('aria-label') || '';
+                            if (!reactions && /^reaction button/i.test(lab)) reactions = num(t);
+                            else if (!comments && /^comment/i.test(lab)) comments = num(t);
+                            else if (!reposts && /^repost/i.test(lab)) reposts = num(t);
+                        }
+                    }
+                    card.querySelectorAll('[aria-label]').forEach(e => {
+                        const a = e.getAttribute('aria-label') || '';
+                        if (!comments && /^[\\d,.]+[KkMm]?\\s+comments?/i.test(a)) comments = num(a);
+                        if (!reposts && /^[\\d,.]+[KkMm]?\\s+reposts?/i.test(a)) reposts = num(a);
+                    });
+
+                    const images = [...card.querySelectorAll('img')]
+                        .map(i => i.getAttribute('src') || '')
+                        .filter(s => s.startsWith('http') && !/profile-displayphoto|profile-framedphoto|company-logo|ghost|static\\.licdn/.test(s));
+                    const video = card.querySelector('video');
+                    const videoSrc = video ? (video.getAttribute('src') || (video.querySelector('source') || {}).src || '') : '';
+                    const article = card.querySelector('a[href*="/pulse/"]');
+
+                    posts.push({
+                        urn,
+                        cardKey,
+                        isRepost,
+                        text: text.substring(0, 10000),
+                        timeText,
+                        reactions,
+                        comments,
+                        reposts,
+                        images: [...new Set(images)].slice(0, 10),
+                        videoUrl: videoSrc && !videoSrc.startsWith('blob:') ? videoSrc : null,
+                        articleUrl: article ? article.getAttribute('href') : null,
+                    });
+                    debug.s0_added++;
+                }
+            }
+
+            // On the comments page only Strategy C applies; the legacy strategies
+            // would serialise a 30+ MB DOM and pick up other people's posts.
+            // With post cards on the page, Strategy 0 is authoritative: the legacy text scans
+            // below could pair one post's text with another post's id.
+            if (commentsPage || debug.cards) {
+                debug.total_found = posts.length;
+                return { posts, debug };
+            }
+
             // == Strategy 1: data-urn with valid activity URN ==
             const s1Els = feedScope.querySelectorAll('[data-urn]');
             debug.s1_candidates = s1Els.length;
@@ -669,7 +993,7 @@ class PersonPostsScraper(BaseScraper):
                 debug.s7_direct_post = true;
                 const mainEl = document.querySelector('main');
                 if (mainEl) {
-                    const data = extractPostData(mainEl, targetUrn || "urn:li:activity:scraped");
+                    const data = extractPostData(mainEl, targetUrn);
                     if (data) {
                         posts.push(data);
                         debug.s7_added = 1;
@@ -686,6 +1010,9 @@ class PersonPostsScraper(BaseScraper):
         print(
             f"[posts-debug] Extraction result: "
             f"scope='{debug_info.get('feedScopeClass', 'N/A')}' | "
+            f"SC={debug_info.get('sc_found', 0)}f/{debug_info.get('sc_added', 0)}a | "
+            f"S0={debug_info.get('cards', 0)}cards/{debug_info.get('s0_links', 0)}l/{debug_info.get('s0_added', 0)}a/"
+            f"{debug_info.get('no_urn', 0)}nolink | "
             f"S1={debug_info.get('s1_candidates', 0)}cands/{debug_info.get('s1_added', 0)}added | "
             f"S2={debug_info.get('s2_candidates', 0)}cands/{debug_info.get('s2_added', 0)}added | "
             f"S3={debug_info.get('s3_candidates', 0)}cands/{debug_info.get('s3_added', 0)}added | "
@@ -704,20 +1031,29 @@ class PersonPostsScraper(BaseScraper):
         result: List[Post] = []
         for data in raw_posts:
             urn = data.get('urn', '')
-            # Normalise URN for URL construction
-            activity_id = ''
-            m = re.search(r'(?:activity|ugcPost|share):(\d+)', urn)
-            if m:
-                activity_id = m.group(1)
-                canonical_urn = f"urn:li:activity:{activity_id}"
-            else:
-                canonical_urn = urn
-                activity_id = urn.split(':')[-1] if ':' in urn else urn
+            # Truncating in JS can cut an emoji in half, which is not valid UTF-8.
+            text = data['text'].encode('utf-8', 'ignore').decode('utf-8')
+            cm = re.match(r'urn:li:comment:\((activity|ugcPost|share):(\d+),', urn)
+            if cm:
+                # A comment: keep its own URN (unique per comment), link to the parent post.
+                result.append(Post(
+                    linkedin_url=f"https://www.linkedin.com/feed/update/urn:li:{cm.group(1)}:{cm.group(2)}/",
+                    urn=urn,
+                    text=text,
+                    posted_date=self._extract_time_from_text(data.get('timeText', '')),
+                ))
+                continue
 
+            if self.own_posts_only and data.get('isRepost'):
+                self.skipped_reposts.add(data.get('cardKey') or urn)
+                continue
+
+            m = _POST_URN_RE.search(urn)
             post = Post(
-                linkedin_url=f"https://www.linkedin.com/feed/update/{canonical_urn}/" if activity_id else "",
-                urn=canonical_urn,
-                text=data['text'],
+                linkedin_url=build_post_url(urn),
+                urn=m.group(0) if m else "",
+                card_key=data.get('cardKey') or None,
+                text=text,
                 posted_date=self._extract_time_from_text(data.get('timeText', '')),
                 reactions_count=self._parse_count(data.get('reactions', '')),
                 comments_count=self._parse_count(data.get('comments', '')),
@@ -736,7 +1072,7 @@ class PersonPostsScraper(BaseScraper):
             return None
         # Match patterns like "2d", "1w", "3 hours ago", "1 month ago"
         match = re.search(
-            r'(\d+[hdwmy]|\d+\s*(?:hour|day|week|month|year)s?\s*ago)',
+            r'(\d+\s*(?:mo|yr)s?\b|\d+[hdwmy]\b|\d+\s*(?:hour|day|week|month|year)s?\s*ago)',
             text, re.IGNORECASE
         )
         if match:
@@ -760,26 +1096,56 @@ class PersonPostsScraper(BaseScraper):
         return None
     
     async def _scroll_for_more_posts(self) -> None:
-        """Scroll down to load more posts with human-like timing.
-        Optimized: tighter wait ranges."""
+        """Load the next batch of posts/comments.
+
+        2026 layout: the list scrolls inside <main id="workspace"> and the next page
+        comes from a "Show more" button; new cards only mount once scrolled into view.
+        So: click "Show more" if present, then keep nudging the last card into view and
+        poll until new items render (instead of fixed multi-second sleeps).
+        """
+        scroll_js = '''(sel) => {
+            const els = document.querySelectorAll(sel);
+            if (els.length) els[els.length - 1].scrollIntoView({ block: 'end' });
+            for (const sc of [document.querySelector('main#workspace'), document.scrollingElement]) {
+                if (sc && sc.scrollHeight > sc.clientHeight) sc.scrollTop = sc.scrollHeight;
+            }
+        }'''
+        count_js = """(sel) => new Set([...document.querySelectorAll(sel)]
+            .map(e => e.getAttribute('componentkey') || e.getAttribute('href'))).size"""
         try:
-            # Occasionally use keyboard End, sometimes scroll by pixels - vary the approach
+            before = await self.page.evaluate(count_js, FEED_ITEM_SELECTOR)
+            # Click the list's "Show more" via JS: Playwright's actionability checks
+            # time out on this button (it sits under a sticky footer), which left
+            # pagination to slow infinite-scroll.
+            try:
+                await self.page.evaluate("""() => {
+                    // On post feeds only the feed's own button counts: "Show more" also
+                    // appears on the unrelated "people you may know" box.
+                    const feed = document.querySelector('[componentkey^="container-update-list"]');
+                    const bs = [...(feed || document).querySelectorAll(feed ? 'button' : 'main button')]
+                        .filter(b => /^show more( results)?$/i.test((b.innerText || '').trim()) && !b.disabled);
+                    const b = bs.pop();
+                    if (!b) return false;
+                    b.scrollIntoView({ block: 'center' });
+                    b.click();
+                    return true;
+                }""")
+            except Exception:
+                pass
+
+            await self.page.evaluate(scroll_js, FEED_ITEM_SELECTOR)
             if random.random() < 0.5:
                 await self.page.keyboard.press('End')
-            else:
-                scroll_by = random.randint(800, 1500)
-                await self.page.evaluate(f'window.scrollBy(0, {scroll_by})')
 
-            # Tighter wait: 0.8 - 2.0s (was 1.5 - 3.5s)
-            await self.page.wait_for_timeout(random.randint(800, 2000))
-
-            # Also try clicking "Show more" buttons if present
-            try:
-                show_more = self.page.locator('button:has-text("Show more results"), button:has-text("Show more")')
-                if await show_more.count() > 0:
-                    await show_more.first.click()
-                    await self.page.wait_for_timeout(random.randint(800, 1500))
-            except:
-                pass
+            # Poll up to ~6s for new items, re-nudging the last card into view — longer
+            # while LinkedIn is still sending the next page.
+            for i in range(90):
+                if i >= 12 and not self._pages_pending:
+                    break
+                await self.page.wait_for_timeout(random.randint(400, 600))
+                if await self.page.evaluate(count_js, FEED_ITEM_SELECTOR) > before:
+                    await self.page.wait_for_timeout(300)
+                    return
+                await self.page.evaluate(scroll_js, FEED_ITEM_SELECTOR)
         except Exception as e:
             logger.debug(f"Error scrolling: {e}")

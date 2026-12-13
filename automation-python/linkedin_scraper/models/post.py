@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field
 class Post(BaseModel):
     linkedin_url: Optional[str] = None
     urn: Optional[str] = None
+    # Feed card id: tells posts apart when LinkedIn exposes no URN for one.
+    card_key: Optional[str] = None
     text: Optional[str] = None
     posted_date: Optional[str] = None
     reactions_count: Optional[int] = None

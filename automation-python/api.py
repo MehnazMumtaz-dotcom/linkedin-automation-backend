@@ -34,6 +34,7 @@ sys.path.insert(0, SCRAPER_ROOT)
 from linkedin_scraper.core.browser import BrowserManager
 from linkedin_scraper.scrapers.person_posts import PersonPostsScraper
 from linkedin_scraper.scrapers.person import PersonScraper
+from linkedin_scraper.scrapers.profile_api import fetch_profile_via_api, ProfileNotFoundError
 from session_fingerprint import browser_options, normalise_fingerprint
 from linkedin_audit import audit_linkedin_request, short_li_at_hash
 
@@ -58,6 +59,15 @@ async def _on_startup():
         import threading
         threading.Thread(target=_cindy.auto_start_if_needed, daemon=True, name="cindy-autostart").start()
 
+        # Warm the Supabase client: the first session lookup costs ~8s, which
+        # otherwise lands on the user's first scrape after a restart.
+        def _warm_db():
+            try:
+                _cindy._get_session_from_db()
+            except Exception as e:
+                print(f"[api] startup DB warm-up failed: {e}", file=sys.stderr, flush=True)
+        threading.Thread(target=_warm_db, daemon=True, name="db-warmup").start()
+
 
 @app.get("/")
 async def root():
@@ -77,6 +87,10 @@ class ScrapeRequest(BaseModel):
     profileUrl: str = ""
     postUrls: list[str] = []
     limit: int = 10
+    # The Scraper page only shows profile + posts; Ceevee/Cara also use comments.
+    includeComments: bool = True
+    # Only what the person wrote, not what they reposted (Scraper, Ceevee and Cara set this).
+    ownPostsOnly: bool = False
 
 
 def cookie_string_to_list(raw: str) -> list:
@@ -116,6 +130,28 @@ def _jitter(lo: float = 1.5, hi: float = 4.5) -> float:
 async def _human_pause(lo: float = 1.5, hi: float = 4.5) -> None:
     await asyncio.sleep(_jitter(lo, hi))
 
+def describe_posts(requested: int, collected: int, stop_reason: str = "", error: str = "", reposts: int = 0) -> dict:
+    """Outcome of one profile's post scrape, so a failure never looks like "no posts"."""
+    if error:
+        state = "partial" if collected else "failed"
+        message = f"Post scraping stopped early: {error}"
+    elif collected >= requested:
+        state, message = "complete", f"Collected all {requested} requested posts."
+    elif stop_reason == "end":
+        state = "fewer"
+        message = (
+            f"This person has {collected} post{'s' if collected != 1 else ''} in total. All of them are shown."
+            if collected else
+            "This person has only reposted other people's posts." if reposts else
+            "LinkedIn shows no accessible posts on this profile."
+        )
+    else:
+        state = "partial"
+        message = f"Collected {collected} of {requested} requested posts before the search limit was reached."
+    if reposts:
+        message += f" {reposts} repost{'s' if reposts != 1 else ''} skipped."
+    return {"state": state, "requested": requested, "collected": collected, "message": message}
+
 def prettify_vanity(vanity: str) -> str:
     """Transform m-ammar-sharif-123 into Ammar Sharif."""
     if not vanity: return "Unknown"
@@ -125,18 +161,20 @@ def prettify_vanity(vanity: str) -> str:
     name = name.replace('-', ' ').replace('.', ' ')
     return name.title().strip() or vanity.title()
 
-def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=None, post_urls: list = None) -> dict:
+def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=None, post_urls: list = None, include_comments: bool = True, own_posts_only: bool = False) -> dict:
     import sys
     import asyncio
 
     if sys.platform == 'win32':
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
+    _scrape_t0 = time.time()
+
     def emit(stage: str, detail: str, pct: int):
         """Send a progress event to the queue if available."""
         if progress_queue:
             progress_queue.put({"stage": stage, "detail": detail, "pct": pct, "ts": time.time()})
-        print(f"[api][progress] {stage}: {detail} ({pct}%)", file=sys.stderr)
+        print(f"[api][progress] +{time.time() - _scrape_t0:.1f}s {stage}: {detail} ({pct}%)", file=sys.stderr)
 
     async def async_scrape():
         from urllib.parse import urlparse, urlunparse
@@ -178,7 +216,15 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
             # LinkedIn's new React-based profile frontend detects headless Chromium
             # and serves a stripped page (~141KB) without Experience/Education/Skills.
             # Non-headless browsers get the full profile (~700KB+).
-            async with BrowserManager(headless=True, **browser_options(fingerprint)) as browser:
+            # Scraping only reads text and URLs, so skip image decoding and video
+            # autoplay — LinkedIn's activity pages embed several video players and
+            # rendering them was the main cause of multi-minute scrapes.
+            lightweight_args = [
+                "--blink-settings=imagesEnabled=false",
+                "--autoplay-policy=user-gesture-required",
+                "--mute-audio",
+            ]
+            async with BrowserManager(headless=True, extra_args=lightweight_args, **browser_options(fingerprint)) as browser:
                 await browser.context.add_cookies(cookies)
                 emit("browser", "Browser ready, cookies loaded", 8)
 
@@ -188,9 +234,10 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                 # a login/authwall page, the cookies are expired.
                 emit("browser", "Warming up session...", 9)
                 _auth_confirmed = False
+                _t_start = time.time()
                 _warmup_urls = [
-                    "https://www.linkedin.com/",
                     "https://www.linkedin.com/feed/",
+                    "https://www.linkedin.com/",
                 ]
                 for _warmup_url in _warmup_urls:
                     try:
@@ -200,7 +247,7 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                             wait_until="domcontentloaded",
                             timeout=30000,
                         )
-                        await asyncio.sleep(random.uniform(1.5, 2.5))
+                        await asyncio.sleep(random.uniform(0.6, 1.2))
                         current_url = browser.page.url
                         audit_linkedin_request(
                             "python-scrape", "scrape-warmup", "GET", _warmup_url,
@@ -225,13 +272,9 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                             print("[api] Warm-up stayed on homepage (not redirected to /feed/) — session may be degraded, trying /feed/ directly", file=sys.stderr)
                             continue
 
-                        # Human warm-up: scroll and read to build natural interaction events
-                        await browser.human_mouse_drift(steps=random.randint(3, 5))
-                        await browser.human_scroll(distance=random.randint(300, 600))
-                        await browser.human_read_pause(min_sec=2.0, max_sec=4.5)
-                        await browser.human_scroll(distance=random.randint(150, 350), direction="up")
-                        await browser.human_read_pause(min_sec=1.0, max_sec=2.5)
-                        await browser.human_mouse_drift(steps=random.randint(2, 3))
+                        # Short human touch (kept brief — every second here is user wait time)
+                        await browser.human_scroll(distance=random.randint(250, 500))
+                        await browser.human_read_pause(min_sec=0.6, max_sec=1.2)
 
                         _auth_confirmed = True
                         emit("browser", f"Session verified (landed: {current_url.split('linkedin.com')[-1][:30]})", 9)
@@ -259,8 +302,8 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                     print("[api] Warm-up inconclusive — proceeding; profile navigation will confirm auth", file=sys.stderr)
                     emit("browser", "Session warm-up inconclusive, proceeding...", 9)
 
-                # Inter-scrape pause — gives LinkedIn's servers time before we hit profile
-                await _human_pause(2.0, 4.0)
+                # Short inter-step pause
+                await _human_pause(0.4, 1.0)
 
                 # ── Custom Posts Navigation ────────────────────────────────────
                 if post_urls and len(post_urls) > 0:
@@ -316,106 +359,154 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
                 else:
                     # ── Step 1: Get the profile ────────────────────────────────────
                     emit("profile", "Scraping profile info", 10)
+                    api_profile = None
                     try:
-                        from linkedin_scraper.callbacks import ProgressCallback
-
-                        class _ProfileCallback(ProgressCallback):
-                            """Relay PersonScraper's internal steps into the SSE 10–25% band."""
-                            async def on_progress(self, message: str, percent: int) -> None:
-                                # PersonScraper reports pct roughly in the 10–35 range.
-                                # Normalise to 0–1 then map linearly into 11–24%.
-                                normalised = max(0.0, min(1.0, (percent - 10) / 25))
-                                sse_pct = 11 + int(normalised * 13)
-                                emit("profile", message, sse_pct)
-
-                        person_scraper = PersonScraper(browser.page, callback=_ProfileCallback())
-                        person = await person_scraper.scrape(p_url)
-
-                        result["profile"].update(person.model_dump())
-                        result["profile"]["headline"] = person.headline or person.job_title or ""
-                        result["profile"]["name"] = person.name or prettify_vanity(vanity_name)
-                        result["profile"]["location"] = person.location or ""
-                        result["profile"]["about"] = person.about or ""
-                        result["profile"]["open_to_work"] = person.open_to_work
-                        result["profile"]["profile_picture_url"] = person.profile_picture_url or ""
-                        result["profile"]["skills"] = [s for s in (person.skills or [])]
-                        result["profile"]["experiences"] = [e.model_dump() for e in (person.experiences or [])]
-                        result["profile"]["educations"] = [e.model_dump() for e in (person.educations or [])]
-                        result["profile"]["accomplishments"] = [a.model_dump() for a in (person.accomplishments or [])]
-                        result["profile"]["interests"] = [i.model_dump() for i in (person.interests or [])]
-                        result["profile"]["contacts"] = [c.model_dump() for c in (person.contacts or [])]
-                        emit("profile", f"Profile scraped: {result['profile']['name']}", 25)
+                        api_profile = await fetch_profile_via_api(browser.page, vanity_name)
+                    except ProfileNotFoundError:
+                        # Stop here: scraping an error page would produce a fake
+                        # profile built from LinkedIn's navigation text.
+                        emit("profile", "Profile not found", 100)
+                        raise
                     except Exception as e:
-                        print(f"[api] Profile scrape error: {e}", file=sys.stderr)
-                        e_str = str(e).lower()
-                        if (
-                            "Not logged in" in str(e)
-                            or "authenticate" in e_str
-                            or "redirect" in e_str
-                            or "err_too_many_redirects" in e_str
-                            or "cookies" in e_str
-                            or "expired" in e_str
-                        ):
-                            raise e
-                        import traceback
-                        traceback.print_exc(file=sys.stderr)
-                        emit("profile", "Profile extraction had errors", 25)
+                        print(f"[api] Profile API error: {e}", file=sys.stderr)
+                    if api_profile:
+                        api_profile["name"] = api_profile.get("name") or prettify_vanity(vanity_name)
+                        result["profile"].update(api_profile)
+                        emit("profile", f"Profile scraped: {result['profile']['name']} "
+                             f"({len(api_profile['experiences'])} experiences, {len(api_profile['skills'])} skills)", 25)
+                    else:
+                        print("[api] Profile API unavailable — falling back to page scraper", file=sys.stderr)
+                        try:
+                            from linkedin_scraper.callbacks import ProgressCallback
 
-                    # ── Step 2: Scrape posts ─────────────────────────────────────────────
-                    emit("posts", "Starting posts scrape", 30)
-                    try:
-                        posts_scraper = PersonPostsScraper(browser.page)
+                            class _ProfileCallback(ProgressCallback):
+                                """Relay PersonScraper's internal steps into the SSE 10–25% band."""
+                                async def on_progress(self, message: str, percent: int) -> None:
+                                    # PersonScraper reports pct roughly in the 10–35 range.
+                                    # Normalise to 0–1 then map linearly into 11–24%.
+                                    normalised = max(0.0, min(1.0, (percent - 10) / 25))
+                                    sse_pct = 11 + int(normalised * 13)
+                                    emit("profile", message, sse_pct)
 
-                        async def posts_progress(stage, detail, pct):
-                            mapped_pct = 30 + int(pct * 0.3)
-                            emit(stage, detail, mapped_pct)
+                            person_scraper = PersonScraper(browser.page, callback=_ProfileCallback())
+                            person = await person_scraper.scrape(p_url)
 
-                        posts = await posts_scraper.scrape(p_url, limit=limit, activity_type="all", on_progress=posts_progress)
-                        emit("posts", f"Found {len(posts)} posts", 60)
+                            # LinkedIn's "This page doesn't exist" page has no member name.
+                            landed = browser.page.url
+                            page_text = (await browser.page.evaluate("document.title + ' ' + (document.querySelector('main')?.innerText || '').slice(0, 400)")).lower()
+                            if "/404" in landed or "page doesn" in page_text or "profile is not available" in page_text or not person.name:
+                                raise ProfileNotFoundError(vanity_name)
 
-                        result["posts"] = [
-                            {
-                                "urn": p.urn or "",
-                                "text": p.text or "",
-                                "postedDate": p.posted_date or "",
-                                "reactionsCount": p.reactions_count or 0,
-                                "commentsCount": p.comments_count or 0,
-                                "repostsCount": p.reposts_count or 0,
-                                "postUrl": p.linkedin_url or "",
-                                "imageUrls": list(p.image_urls or []),
-                                "videoUrl": p.video_url,
-                                "articleUrl": p.article_url,
-                            }
-                            for p in posts
-                        ]
-                    except Exception as e:
-                        print(f"[api] Posts scrape error: {e}", file=sys.stderr)
-                        emit("posts", "Posts extraction had errors", 60)
+                            result["profile"].update(person.model_dump())
+                            headline = person.headline or person.job_title or ""
+                            # Navigation-bar text such as "0 notifications" is not a headline.
+                            if re.fullmatch(r"\s*\d+\s+notifications?\s*", headline, re.I):
+                                headline = person.job_title or ""
+                            result["profile"]["headline"] = headline
+                            result["profile"]["name"] = person.name or prettify_vanity(vanity_name)
+                            result["profile"]["location"] = person.location or ""
+                            result["profile"]["about"] = person.about or ""
+                            result["profile"]["open_to_work"] = person.open_to_work
+                            result["profile"]["profile_picture_url"] = person.profile_picture_url or ""
+                            result["profile"]["skills"] = [s for s in (person.skills or [])]
+                            result["profile"]["experiences"] = [e.model_dump() for e in (person.experiences or [])]
+                            result["profile"]["educations"] = [e.model_dump() for e in (person.educations or [])]
+                            result["profile"]["accomplishments"] = [a.model_dump() for a in (person.accomplishments or [])]
+                            result["profile"]["interests"] = [i.model_dump() for i in (person.interests or [])]
+                            result["profile"]["contacts"] = [c.model_dump() for c in (person.contacts or [])]
+                            emit("profile", f"Profile scraped: {result['profile']['name']}", 25)
+                        except ProfileNotFoundError:
+                            emit("profile", "Profile not found", 100)
+                            raise
+                        except Exception as e:
+                            print(f"[api] Profile scrape error: {e}", file=sys.stderr)
+                            e_str = str(e).lower()
+                            if (
+                                "Not logged in" in str(e)
+                                or "authenticate" in e_str
+                                or "redirect" in e_str
+                                or "err_too_many_redirects" in e_str
+                                or "cookies" in e_str
+                                or "expired" in e_str
+                            ):
+                                raise e
+                            import traceback
+                            traceback.print_exc(file=sys.stderr)
+                            emit("profile", "Profile extraction had errors", 25)
 
-                    # ── Step 3: Scrape comments ─────────────────────────────────────────────
-                    emit("comments", "Starting comments scrape", 65)
-                    try:
-                        comment_limit = max(5, limit // 2)
+                    # ── Step 2 + 3: posts and (for Ceevee/Cara) comments ─────────────────
+                    # The two activity pages are independent, so they load in two tabs at
+                    # the same time — the comments page alone used to add 25-60s.
+                    async def scrape_posts_task():
+                        emit("posts", "Starting posts scrape", 30)
+                        try:
+                            posts_scraper = PersonPostsScraper(browser.page, own_posts_only=own_posts_only)
 
-                        async def comments_progress(stage, detail, pct):
-                            mapped_pct = 65 + int(pct * 0.3)
-                            emit(stage, detail, mapped_pct)
+                            async def posts_progress(stage, detail, pct):
+                                emit(stage, detail, 30 + int(pct * 0.6))
 
-                        comments = await posts_scraper.scrape(p_url, limit=comment_limit, activity_type="comments", on_progress=comments_progress)
-                        emit("comments", f"Found {len(comments)} comments", 95)
+                            posts = await posts_scraper.scrape(p_url, limit=limit, activity_type="all", on_progress=posts_progress)
+                            emit("posts", f"Found {len(posts)} posts", 90)
+                            result["posts"] = [
+                                {
+                                    "urn": p.urn or "",
+                                    "text": p.text or "",
+                                    "postedDate": p.posted_date or "",
+                                    "reactionsCount": p.reactions_count or 0,
+                                    "commentsCount": p.comments_count or 0,
+                                    "repostsCount": p.reposts_count or 0,
+                                    "postUrl": p.linkedin_url or "",
+                                    "imageUrls": list(p.image_urls or []),
+                                    "videoUrl": p.video_url,
+                                    "articleUrl": p.article_url,
+                                }
+                                for p in posts
+                            ]
+                            result["postsStatus"] = describe_posts(limit, len(posts), posts_scraper.stop_reason, reposts=len(posts_scraper.skipped_reposts))
+                        except Exception as e:
+                            result["postsStatus"] = describe_posts(limit, len(result["posts"]), error=str(e).split("\n")[0][:200])
+                            print(f"[api] Posts scrape error: {e}", file=sys.stderr)
+                            emit("posts", "Posts extraction had errors", 90)
 
-                        result["comments"] = [
-                            {
-                                "urn": p.urn or "",
-                                "text": p.text or "",
-                                "postedDate": p.posted_date or "",
-                                "postUrl": p.linkedin_url or "",
-                            }
-                            for p in comments
-                        ]
-                    except Exception as e:
-                        print(f"[api] Comments scrape error: {e}", file=sys.stderr)
-                        emit("comments", "Comments extraction had errors", 95)
+                    async def scrape_comments_task():
+                        # Small stagger so the two tabs don't open in the same instant.
+                        await asyncio.sleep(random.uniform(1.0, 2.0))
+                        emit("comments", "Loading comments in parallel", 32)
+                        comments_page = None
+                        try:
+                            comments_page = await browser.context.new_page()
+                            comment_scraper = PersonPostsScraper(comments_page)
+                            comments = await comment_scraper.scrape(p_url, limit=max(5, limit // 2), activity_type="comments")
+                            result["comments"] = [
+                                {
+                                    "urn": p.urn or "",
+                                    "text": p.text or "",
+                                    "postedDate": p.posted_date or "",
+                                    "postUrl": p.linkedin_url or "",
+                                }
+                                for p in comments
+                            ]
+                            emit("comments", f"Found {len(comments)} comments", 60)
+                        except Exception as e:
+                            print(f"[api] Comments scrape error: {e}", file=sys.stderr)
+                            emit("comments", "Comments extraction had errors", 60)
+                        finally:
+                            if comments_page is not None:
+                                try:
+                                    await comments_page.close()
+                                except Exception:
+                                    pass
+
+                    if include_comments:
+                        await asyncio.gather(scrape_posts_task(), scrape_comments_task())
+                    else:
+                        await scrape_posts_task()
+
+                # Hand the result to the SSE stream now — closing Chrome can take
+                # 5-10s on a busy machine and the user shouldn't wait for it.
+                if progress_queue:
+                    emit("done", f"Complete — {len(result['posts'])} posts, {len(result.get('comments', []))} comments", 100)
+                    progress_queue.put({"stage": "result", "data": result, "pct": 100})
 
 
         except Exception as e:
@@ -424,6 +515,7 @@ def _do_scrape(cookie_string: str, profile_url: str, limit: int, progress_queue=
             print(f"Top level error in do_scrape: {error_trace}", file=sys.stderr)
             return {"error": str(e), "traceback": error_trace}
 
+        print(f"[api] Scrape finished in {time.time() - _t_start:.1f}s" if '_t_start' in locals() else "[api] Scrape finished", file=sys.stderr)
         emit("done", f"Complete — {len(result['posts'])} posts, {len(result.get('comments', []))} comments", 100)
         return result
 
@@ -450,7 +542,9 @@ async def run_scrape(request: ScrapeRequest):
             request.profileUrl or "",
             request.limit,
             None,
-            request.postUrls
+            request.postUrls,
+            request.includeComments,
+            request.ownPostsOnly,
         )
         return result
     except Exception as e:
@@ -472,7 +566,7 @@ async def run_scrape_stream(request: ScrapeRequest):
     progress_q = queue.Queue()
 
     def run_in_thread():
-        return _do_scrape(request.cookieString, request.profileUrl or "", request.limit, progress_q, request.postUrls)
+        return _do_scrape(request.cookieString, request.profileUrl or "", request.limit, progress_q, request.postUrls, request.includeComments, request.ownPostsOnly)
 
     future = executor.submit(run_in_thread)
 
@@ -487,6 +581,8 @@ async def run_scrape_stream(request: ScrapeRequest):
                 try:
                     evt = progress_q.get_nowait()
                     yield f"data: {json.dumps(evt)}\n\n"
+                    if evt.get("stage") == "result":
+                        return  # result published early; browser cleanup continues in the worker
                     sent_something = True
                     last_heartbeat = time.time()
                 except queue.Empty:
@@ -504,6 +600,8 @@ async def run_scrape_stream(request: ScrapeRequest):
             try:
                 evt = progress_q.get_nowait()
                 yield f"data: {json.dumps(evt)}\n\n"
+                if evt.get("stage") == "result":
+                    return
             except queue.Empty:
                 break
 

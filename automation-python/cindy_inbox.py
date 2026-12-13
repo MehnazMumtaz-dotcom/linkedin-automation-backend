@@ -290,6 +290,48 @@ def _single(resp) -> _SingleResult:
     return _SingleResult(rows[0] if rows else None)
 
 
+# ─── Per-account data ─────────────────────────────────────────────────────────
+# Same rule as the Node backend (src/lib/accountScope.ts): rows are stored
+# under the connected LinkedIn account's member URN (account_urn), so one
+# account never sees or messages another account's conversations.
+_ACCOUNT_SCOPE_READY = None
+_ACCOUNT_SCOPE_CHECKED_AT = 0.0
+
+
+def _account_scope_ready() -> bool:
+    global _ACCOUNT_SCOPE_READY, _ACCOUNT_SCOPE_CHECKED_AT
+    if _ACCOUNT_SCOPE_READY:
+        return True
+    if _ACCOUNT_SCOPE_READY is False and time.time() - _ACCOUNT_SCOPE_CHECKED_AT < 60:
+        return False
+    _ACCOUNT_SCOPE_CHECKED_AT = time.time()
+    try:
+        _get_supabase().from_("conversations").select("account_urn").limit(1).execute()
+        _ACCOUNT_SCOPE_READY = True
+    except Exception:
+        _ACCOUNT_SCOPE_READY = False
+    return bool(_ACCOUNT_SCOPE_READY)
+
+
+def _current_account_urn():
+    """Member URN of the connected account (stored with the session by the Node backend)."""
+    try:
+        rows = _get_supabase().from_("bot_sessions").select("extra_data").eq("bot_id", _get_cindy_bot_id()) \
+            .eq("session_type", "li_session").eq("status", "active").limit(1).execute().data or []
+        urn = ((rows[0].get("extra_data") or {}).get("account") or {}).get("viewerUrn") if rows else None
+        return urn if isinstance(urn, str) and urn.startswith("urn:li:fsd_profile:") else None
+    except Exception:
+        return None
+
+
+def _owner_fields() -> dict:
+    """{"account_urn": …} for a new row, or {} before the account_urn migration / when unknown."""
+    if not _account_scope_ready():
+        return {}
+    urn = _current_account_urn()
+    return {"account_urn": urn} if urn else {}
+
+
 def _get_cindy_bot_id() -> str:
     global _cindy_bot_id
     if _cindy_bot_id is not None:
@@ -640,6 +682,7 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
             conv_uuid = conv_result.data["id"]
         else:
             new_conv = sb.from_("conversations").insert({
+                **_owner_fields(),
                 "bot_id": bot_id,
                 "external_conversation_id": conversation_id,
                 "sender_id": sender_id or conversation_id,
@@ -658,6 +701,7 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
                 return
 
         sb.from_("escalations").insert({
+            **_owner_fields(),
             "bot_id": bot_id,
             "conversation_id": conv_uuid,
             "platform": "LinkedIn",
@@ -817,6 +861,7 @@ def _register_follow_up(
             }).eq("id", existing.data[0]["id"]).execute()
         else:
             sb.from_("follow_up_records").insert({
+                **_owner_fields(),
                 "bot_id": bot_id, "user_id": conversation_urn, "user_name": sender_name,
                 "original_message_id": msg_id, "original_message_text": reply_text,
                 "original_message_sent_at": now, "reply_received": False, "follow_ups_sent": 0,
@@ -837,7 +882,12 @@ async def _process_follow_ups(page, csrf_token: str, fingerprint: dict) -> None:
         bot_id = _get_cindy_bot_id()
         now = datetime.now(timezone.utc).isoformat()
 
-        result = sb.from_("follow_up_records").select("*").eq("bot_id", bot_id).eq("status", "active").eq("reply_received", False).lte("next_followup_scheduled_at", now).execute()
+        # Only the connected account's own follow-ups (its LinkedIn tab can't message anyone else's prospects).
+        owner = _owner_fields()
+        if not owner:
+            print("[cindy][followup] Connected LinkedIn account not identified (or account_urn migration missing) — skipping follow-ups", file=sys.stderr, flush=True)
+            return
+        result = sb.from_("follow_up_records").select("*").eq("bot_id", bot_id).eq("account_urn", owner["account_urn"]).eq("status", "active").eq("reply_received", False).lte("next_followup_scheduled_at", now).execute()
         due = result.data or []
 
         if not due:
@@ -1457,6 +1507,7 @@ async def _cron_tick_async(force: bool = False) -> None:
                                 sb.from_("conversations").update({"last_activity": now_iso, "sender_name": sender_name}).eq("id", conv_id).execute()
                             else:
                                 new_conv = sb.from_("conversations").insert({
+                                    **_owner_fields(),
                                     "bot_id": bot_id, "external_conversation_id": conversation_urn,
                                     "sender_id": sender_urn, "sender_name": sender_name,
                                     "last_activity": now_iso,

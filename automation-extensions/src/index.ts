@@ -9,6 +9,7 @@ import { connectDatabase } from "./db";
 import authRoutes from "./routes/auth";
 import scrapeRoutes from "./routes/scrape";
 import ceeveeRoutes from "./routes/ceevee";
+import ceeveeHistoryRoutes from "./routes/ceevee-history";
 import caraRoutes from "./routes/cara";
 import cindyRoutes from "./routes/cindy";
 import knowledgeBaseRoutes from "./routes/knowledge-base";
@@ -64,6 +65,7 @@ app.use("/api/scrape-stream", (req, res, next) => {
 
 app.use("/api/cara", caraRoutes);
 app.use("/api/cindy", cindyRoutes);
+app.use("/api/ceevee/history", ceeveeHistoryRoutes);
 app.use("/api/ceevee", ceeveeRoutes);
 app.use("/api/ceevee-stream", (req, res, next) => {
   if (req.path === "/") req.url = "/stream";

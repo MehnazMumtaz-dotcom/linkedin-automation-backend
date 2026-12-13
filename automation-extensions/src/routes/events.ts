@@ -4,7 +4,7 @@ import {
   removeSSEClient,
   getCronStatuses,
 } from "../lib/sseEmitter";
-import { supabase, getBotId } from "../lib/supabase";
+import { currentSessionState } from "../lib/sessionAlert";
 
 const router = Router();
 
@@ -23,34 +23,20 @@ router.get("/", async (req: Request, res: Response) => {
 
   // ── Send initial state on connect ─────────────────────────────────────────
   try {
-    const cindyId = await getBotId("cindy");
-
-    const [rawAlerts, cindySession] = await Promise.all([
-      supabase.from("session_alerts").select("*").eq("bot_id", cindyId).eq("status", "pending"),
-      supabase.from("bot_sessions").select("id").eq("bot_id", cindyId).eq("session_type", "li_session").eq("status", "active").limit(1).maybeSingle(),
-    ]);
-
-    // Map UUID → name so frontend gets human-readable botId
-    const botIdToName: Record<string, string> = {
-      [cindyId]: "cindy",
-    };
-    const activeBotIds = new Set<string>();
-    if (cindySession.data) activeBotIds.add(cindyId);
-
-    const sessionAlerts = (rawAlerts.data ?? [])
-      .filter((a: any) => !activeBotIds.has(a.bot_id as string))
-      .map((a: any) => ({ botId: botIdToName[a.bot_id as string] ?? a.bot_id, platform: a.platform as string }));
-
+    const { alerts } = await currentSessionState();
     res.write(
       `event: connected\ndata: ${JSON.stringify({
-        sessionAlerts,
+        sessionAlerts: alerts,
         cronStatuses: getCronStatuses(),
       })}\n\n`
     );
-  } catch {
+  } catch (err) {
+    // Unknown is not "expired": send no alerts and let the client keep checking.
+    console.warn("[events] session snapshot failed:", err instanceof Error ? err.message : err);
     res.write(
       `event: connected\ndata: ${JSON.stringify({
         sessionAlerts: [],
+        sessionUnknown: true,
         cronStatuses: getCronStatuses(),
       })}\n\n`
     );

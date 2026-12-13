@@ -1,13 +1,16 @@
 import { Router, Request as ExRequest, Response as ExResponse } from "express";
 import OpenAI from "openai";
 import { randomUUID, randomBytes } from "crypto";
-import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, registerFollowUpRecord } from "../lib/supabase";
+import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, getBotSettings, mergeBotSettings, getCronIntervals } from "../lib/supabase";
+import { applyFollowUpSent, dueFollowUps, markFollowUpsReplied, shouldStartFollowUp, startFollowUpChain } from "../lib/followUps";
 import { extractJsessionId, parseCookieString, getLinkedInCookies } from "../lib/linkedin";
-import { broadcastCronStatus } from "../lib/sseEmitter";
+import { broadcastCronStatus, broadcastSSE } from "../lib/sseEmitter";
 import { buildStableLinkedInHeaders, getSessionFingerprint } from "../lib/fingerprint";
 import { expireCindyLinkedInSession, isKnownFailedLinkedInSession, rememberFailedLinkedInSessionHash } from "../lib/sessionState";
 import { writeLinkedInAudit } from "../lib/linkedinAudit";
-import { parseUnread } from "../lib/cindyInbox";
+import { inboxConversationUrns, inboxViewerAccount, parseUnread } from "../lib/cindyInbox";
+import { storeSessionAccount } from "../lib/sessionAccount";
+import { claimInboxThreads, listScope } from "../lib/accountScope";
 import { requireApiKey } from "../middleware/auth";
 
 const router = Router();
@@ -22,6 +25,58 @@ const RELAY_HEARTBEAT_MAX_AGE_MS = 7 * 60 * 1000;
 function relayActive(): boolean {
   const last = (globalThis as any).cindy_relay_lastHeartbeat as number | undefined;
   return typeof last === "number" && Date.now() - last < RELAY_HEARTBEAT_MAX_AGE_MS;
+}
+
+// ── Extension-relay cron state ────────────────────────────────────────────────
+// The Activity Log, "Replies Sent" counter and Last Check on the Cron tab used
+// to come only from the Python engine, so with the extension engine they were
+// always empty and the cron looked dead. The relay now records them here.
+type RelayLogType = "info" | "success" | "error" | "warning";
+type RelayLogEntry = { time: string; message: string; type: RelayLogType };
+const RELAY_LOG_LIMIT = 100;
+// Safety caps per run, so a big backlog of old unread threads is answered
+// gradually instead of in one burst that LinkedIn could flag as spam.
+const MAX_REPLIES_PER_RUN = Math.max(1, Number(process.env.CINDY_MAX_REPLIES_PER_RUN) || 5);
+const MAX_FOLLOWUPS_PER_RUN = Math.max(1, Number(process.env.CINDY_MAX_FOLLOWUPS_PER_RUN) || 5);
+
+function relayGlobals(): { cindy_relay_logs: RelayLogEntry[]; cindy_relay_sentCount: number; [key: string]: any } {
+  const g = globalThis as any;
+  if (!Array.isArray(g.cindy_relay_logs)) g.cindy_relay_logs = [];
+  if (typeof g.cindy_relay_sentCount !== "number") g.cindy_relay_sentCount = 0;
+  return g;
+}
+
+export function relayLog(message: string, type: RelayLogType = "info"): void {
+  const logs = relayGlobals().cindy_relay_logs;
+  logs.push({ time: new Date().toISOString(), message: String(message).slice(0, 300), type });
+  if (logs.length > RELAY_LOG_LIMIT) logs.splice(0, logs.length - RELAY_LOG_LIMIT);
+}
+
+/** Cron on/off is stored in bot_settings so it survives a backend restart. */
+async function loadRelayCronEnabled(): Promise<boolean> {
+  const g = relayGlobals();
+  if (typeof g.cindy_relay_cron_enabled === "boolean") return g.cindy_relay_cron_enabled;
+  try {
+    const settings = await getBotSettings("cindy");
+    g.cindy_relay_cron_enabled = settings?.cindy_relay_cron?.enabled === true;
+  } catch {
+    return false; // DB unreachable — try again on the next call
+  }
+  return g.cindy_relay_cron_enabled;
+}
+
+async function saveRelayCronEnabled(enabled: boolean): Promise<void> {
+  relayGlobals().cindy_relay_cron_enabled = enabled;
+  await mergeBotSettings("cindy", { cindy_relay_cron: { enabled, updatedAt: new Date().toISOString() } });
+}
+
+async function cronIntervalSeconds(): Promise<number> {
+  try {
+    const stored = await getCronIntervals();
+    return Math.max(300, Number(stored?.cindy) || 300);
+  } catch {
+    return 300;
+  }
 }
 
 // ─── Python backend base URL ──────────────────────────────────────────────────
@@ -48,7 +103,10 @@ async function pythonTickRunning(): Promise<boolean> {
 // ─── Startup: sync Cindy's Python-side cron state into Node.js globals ────────
 // Without this, SSE broadcasts "Cindy running=false" until the first GET poll.
 setTimeout(async () => {
-  if (!pythonCindyEnabled()) return;
+  if (!pythonCindyEnabled()) {
+    if (await loadRelayCronEnabled()) broadcastCronStatus();
+    return;
+  }
   try {
     const r = await fetch(`${getPythonBase()}/cindy/inbox/cron`, {
       headers: { "ngrok-skip-browser-warning": "true" },
@@ -306,6 +364,11 @@ async function getKnowledgeContext(): Promise<string> {
 
 async function createEscalation(params: { conversationId: string; senderName: string; lastMessage: string; reason: string }): Promise<void> {
   try {
+    // The reply is generated before it is sent (and before /relay/sent stores
+    // the conversation), so make sure the conversation row exists first —
+    // otherwise the escalation was saved with conversation_id = null and the
+    // Escalations tab could not link it to the chat.
+    await getOrCreateConversation("cindy", params.conversationId, "", params.senderName || "Unknown");
     await findOrCreateEscalation("cindy", params.conversationId, {
       platform: "LinkedIn",
       senderName: params.senderName,
@@ -475,7 +538,7 @@ router.get("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => {
 
     const parsedUnread = parseUnread(data, viewer.profileUrn);
     console.info("[cindy][inbox] Structural summary", parsedUnread.summary);
-    res.json({ success: true, unread: parsedUnread.unread, totalFetched: parsedUnread.unread.length, checkedAt: new Date().toISOString() });
+    res.json({ success: true, unread: parsedUnread.unread, awaitingReply: parsedUnread.awaitingReply, totalFetched: parsedUnread.unread.length, checkedAt: new Date().toISOString(), summary: parsedUnread.summary });
     return;
 
     const root = asRecord(data);
@@ -661,15 +724,49 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
 // These endpoints never make a LinkedIn request.
 router.post("/relay/auth-failed", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
   rememberFailedLinkedInSessionHash(req.body?.liAtHash);
+  relayLog("LinkedIn is logged out in the extension's Chrome — log in to LinkedIn there, then press Replace in DB.", "error");
   await expireCindyLinkedInSession(null);
   res.status(401).json({ success: false, error: "LinkedIn session expired — log in to LinkedIn in this browser." });
 });
 
 router.post("/relay/heartbeat", requireApiKey, (_req: ExRequest, res: ExResponse): void => {
-  (globalThis as any).cindy_relay_lastHeartbeat = Date.now();
-  broadcastCronStatus();
+  const g = globalThis as any;
+  const wasActive = relayActive();
+  g.cindy_relay_lastHeartbeat = Date.now();
+  // Push only on a state change: the extension now pings every minute.
+  if (!wasActive) broadcastCronStatus();
   res.json({ success: true, relayActive: true });
 });
+
+router.post("/relay/log", requireApiKey, (req: ExRequest, res: ExResponse): void => {
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+  const type = ["info", "success", "error", "warning"].includes(req.body?.type) ? req.body.type as RelayLogType : "info";
+  if (!message) { res.status(400).json({ error: "message is required." }); return; }
+  relayLog(message, type);
+  res.json({ success: true });
+});
+
+/**
+ * Whose inbox this is (the viewer's own participant entry — no extra LinkedIn
+ * request) and, when it belongs to the saved session, store it as the
+ * connected account shown in every bot's header.
+ */
+async function rememberInboxOwner(rawInbox: unknown, viewerUrn: string, browserLiAtHash: unknown) {
+  const viewer = inboxViewerAccount(rawInbox, viewerUrn);
+  if (!viewer) return null;
+  try {
+    const hash = typeof browserLiAtHash === "string" && browserLiAtHash ? browserLiAtHash : null;
+    const result = await storeSessionAccount({ ...viewer, viewerUrn }, hash, "inbox");
+    if (result !== "mismatch") {
+      // Earlier (pre-separation) conversations that are in this inbox belong to this account.
+      await claimInboxThreads(viewerUrn, inboxConversationUrns(rawInbox)).catch(() => 0);
+    }
+    return { ...viewer, sessionMatch: result !== "mismatch" };
+  } catch (err) {
+    console.warn("[cindy][relay] could not store the inbox owner:", err instanceof Error ? err.message : "unknown error");
+    return { ...viewer, sessionMatch: true };
+  }
+}
 
 router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
   try {
@@ -678,17 +775,45 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
     if (!rawInbox || !viewerUrn) { res.status(400).json({ error: "rawInbox and viewerUrn are required." }); return; }
     const parsed = parseUnread(rawInbox, viewerUrn);
     console.info("[cindy][relay] Structural summary", parsed.summary);
+    const viewer = await rememberInboxOwner(rawInbox, viewerUrn, req.body?.liAtHash);
     if (req.query.preview === "1" || req.body?.preview === true) {
-      res.json({ success: true, unread: parsed.unread, totalFetched: parsed.unread.length, checkedAt: new Date().toISOString(), summary: parsed.summary });
+      res.json({ success: true, unread: parsed.unread, awaitingReply: parsed.awaitingReply, totalFetched: parsed.unread.length, checkedAt: new Date().toISOString(), summary: parsed.summary, viewer });
       return;
     }
-    const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
+
+    // ── Cron run (alarm or "Run now") ──
+    const g = relayGlobals();
+    g.cindy_relay_lastRun = new Date().toISOString();
+    broadcastCronStatus();
+    const trigger = req.body?.trigger === "manual" ? "manual run" : "scheduled run";
+
+    // A prospect who wrote again has replied: stop their follow-up chain.
+    await markFollowUpsReplied("cindy", parsed.unread.flatMap((m) => [m.conversationUrn, m.senderUrn]));
+
+    const pending: typeof parsed.unread = [];
     for (const message of parsed.unread) {
-      if (await isMessageProcessed("cindy", message.messageId)) continue;
+      if (!(await isMessageProcessed("cindy", message.messageId))) pending.push(message);
+    }
+    const batch = pending.slice(0, MAX_REPLIES_PER_RUN);
+    const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
+    for (const message of batch) {
       toSend.push({ ...message, replyText: await generateRelayReply(message.conversationUrn, message.messageText, message.senderName) });
     }
-    res.json({ success: true, toSend, summary: parsed.summary });
+
+    // Due follow-ups, except for people who are being answered in this run.
+    const answering = new Set(parsed.unread.flatMap((m) => [m.conversationUrn, m.senderUrn]));
+    const followUps = await dueFollowUps("cindy", MAX_FOLLOWUPS_PER_RUN, answering);
+
+    const deferred = pending.length - batch.length;
+    relayLog(
+      `Inbox checked (${trigger}): ${parsed.unread.length} unread, ${toSend.length} new to answer`
+        + (deferred > 0 ? `, ${deferred} left for the next run` : "")
+        + (followUps.length ? `, ${followUps.length} follow-up(s) due` : ""),
+      "info",
+    );
+    res.json({ success: true, toSend, followUps, summary: parsed.summary });
   } catch (err) {
+    relayLog(`Could not prepare replies: ${err instanceof Error ? err.message : "unknown error"}`, "error");
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : "Could not prepare relay replies." });
   }
 });
@@ -702,13 +827,47 @@ router.post("/relay/sent", requireApiKey, async (req: ExRequest, res: ExResponse
     }
     const newlyProcessed = await markMessageProcessed("cindy", messageId, conversationUrn);
     if (!newlyProcessed) { res.json({ success: true, duplicate: true }); return; }
+    const g = relayGlobals();
+    g.cindy_relay_sentCount += 1;
+    relayLog(`Replied to ${senderName || "a prospect"}`, "success");
+
     const conversationId = await getOrCreateConversation("cindy", conversationUrn, senderUrn || "", senderName || "Unknown");
     await appendMessage(conversationId, "prospect", messageText, "linkedin_inbox");
     await appendMessage(conversationId, "cindy", replyText, "cindy_auto");
-    await registerFollowUpRecord("cindy", senderUrn || conversationUrn, senderName || "Unknown", messageId, messageText, new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString());
-    res.json({ success: true, duplicate: false, persistedAt: new Date().toISOString() });
+
+    // The prospect wrote, so any earlier chain is answered; then start a new
+    // one only when the follow-up rules ask for it (same as the Python engine).
+    let followUp: string = "not-needed";
+    try {
+      await markFollowUpsReplied("cindy", [conversationUrn, senderUrn]);
+      if (await shouldStartFollowUp("cindy", replyText, [messageText])) {
+        followUp = await startFollowUpChain("cindy", conversationUrn, senderName || "Unknown", replyText, messageId);
+        if (followUp !== "already-replied") relayLog(`Follow-up chain ${followUp} for ${senderName || "prospect"}`, "info");
+      }
+    } catch (err) {
+      console.warn("[cindy][relay] follow-up registration failed:", err instanceof Error ? err.message : err);
+    }
+    res.json({ success: true, duplicate: false, followUp, persistedAt: new Date().toISOString() });
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : "Could not persist relay result." });
+  }
+});
+
+router.post("/relay/followup-sent", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
+  try {
+    const recordId = req.body?.recordId;
+    const followUpNumber = Number(req.body?.followUpNumber);
+    if (!recordId || !Number.isInteger(followUpNumber)) { res.status(400).json({ error: "recordId and followUpNumber are required." }); return; }
+    const { data: row } = await supabase.from("follow_up_records").select("*").eq("id", recordId).maybeSingle();
+    if (!row) { res.status(404).json({ error: "Record not found." }); return; }
+    // Idempotent: only the expected next number advances the record.
+    if ((row.follow_ups_sent ?? 0) + 1 !== followUpNumber) { res.json({ success: true, duplicate: true }); return; }
+    const { isLast } = await applyFollowUpSent(row, followUpNumber);
+    relayLog(`Follow-up #${followUpNumber} sent to ${row.user_name || "prospect"}${isLast ? " (final)" : ""}`, "success");
+    broadcastSSE("followup-sent", { botId: "cindy", userName: row.user_name, followUpNumber, isFinal: isLast });
+    res.json({ success: true, followUpNumber, isFinal: isLast });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : "Could not record the follow-up." });
   }
 });
 
@@ -718,17 +877,20 @@ router.post("/relay/sent", requireApiKey, async (req: ExRequest, res: ExResponse
 // GET /api/cindy/inbox/cron — proxy status from Python
 router.get("/inbox/cron", async (_req: ExRequest, res: ExResponse): Promise<void> => {
   if (!pythonCindyEnabled()) {
-    const g = globalThis as any;
+    const g = relayGlobals();
+    const enabled = await loadRelayCronEnabled();
     res.json({
-      running: Boolean(g.cindy_relay_cron_enabled),
+      running: enabled,
       relayActive: relayActive(),
-      relayCronEnabled: Boolean(g.cindy_relay_cron_enabled),
+      relayLastSeen: typeof g.cindy_relay_lastHeartbeat === "number" ? new Date(g.cindy_relay_lastHeartbeat).toISOString() : null,
+      relayCronEnabled: enabled,
       engine: "extension",
+      intervalSeconds: await cronIntervalSeconds(),
       sessionSuspended: false,
       tickRunning: false,
       lastRun: g.cindy_relay_lastRun ?? null,
-      logs: [],
-      processedCount: 0,
+      logs: g.cindy_relay_logs,
+      processedCount: g.cindy_relay_sentCount,
     });
     return;
   }
@@ -764,17 +926,33 @@ router.post("/inbox/cron", async (req: ExRequest, res: ExResponse): Promise<void
   console.log(`[cindy-cron-proxy] POST action=${action}`);
 
   if (!pythonCindyEnabled()) {
-    const g = globalThis as any;
-    if (action === "start") g.cindy_relay_cron_enabled = true;
-    if (action === "stop") g.cindy_relay_cron_enabled = false;
-    g.cindy_relay_lastRun = action === "start" ? new Date().toISOString() : g.cindy_relay_lastRun ?? null;
+    const g = relayGlobals();
+    if (action === "clear_logs") {
+      g.cindy_relay_logs.length = 0;
+      res.json({ success: true });
+      return;
+    }
+    if (action !== "start" && action !== "stop") {
+      res.status(409).json({ success: false, engine: "extension", error: "With the Chrome extension engine, use the 'Run now' button — the extension performs the inbox check." });
+      return;
+    }
+    try {
+      await saveRelayCronEnabled(action === "start");
+    } catch (err) {
+      // Still applies until the backend restarts; just not remembered.
+      console.warn("[cindy-cron] could not persist relay cron state:", err instanceof Error ? err.message : err);
+    }
+    relayLog(action === "start"
+      ? (relayActive()
+        ? "Auto-reply cron started — the extension checks the inbox at the set interval."
+        : "Auto-reply cron started, but the Chrome extension has not checked in yet. Keep Chrome open with the extension enabled.")
+      : "Auto-reply cron stopped.", action === "start" && !relayActive() ? "warning" : "info");
     broadcastCronStatus();
     res.json({
-      success: action === "start" || action === "stop",
-      running: Boolean(g.cindy_relay_cron_enabled),
+      success: true,
+      running: action === "start",
       relayActive: relayActive(),
       engine: "extension",
-      error: action === "start" || action === "stop" ? undefined : "This action is available only when CINDY_ENGINE=python.",
     });
     return;
   }
@@ -816,10 +994,14 @@ router.post("/inbox/cron", async (req: ExRequest, res: ExResponse): Promise<void
 router.get("/conversations", async (_req: ExRequest, res: ExResponse): Promise<void> => {
   try {
     const botId = await getBotId("cindy");
+    // Only the connected LinkedIn account's own conversations.
+    const scope = await listScope();
+    if (scope.mode !== "account") { res.json({ success: true, conversations: [], scope: scope.reason }); return; }
     const { data: conversations } = await supabase
       .from("conversations")
       .select("*, messages(*)")
       .eq("bot_id", botId)
+      .eq("account_urn", scope.urn)
       .order("last_activity", { ascending: false })
       .limit(50);
     res.json({ success: true, conversations: conversations ?? [] });

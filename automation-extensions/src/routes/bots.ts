@@ -6,6 +6,7 @@ import { broadcastSSE } from "../lib/sseEmitter";
 import { normalizeSessionFingerprint } from "../lib/fingerprint";
 import { clearFailedLinkedInSession } from "../lib/sessionState";
 import { shortSessionHash } from "../lib/sessionHash";
+import { accountForSession, BOTS_USING_SESSION, storeSessionAccount } from "../lib/sessionAccount";
 
 const router = Router();
 
@@ -45,6 +46,49 @@ router.get("/", async (_req: Request, res: Response): Promise<void> => {
   } catch (err) {
     console.error("[Bots] GET failed:", err);
     res.status(500).json({ error: "Failed to fetch bot statuses" });
+  }
+});
+
+// ── Connected LinkedIn account (shown as the avatar in every bot's header) ──
+// The details come from the user's own Chrome — the extension's LinkedIn /me
+// lookup, or the viewer's own entry in the inbox Cindy already reads — and are
+// tied to the saved session's li_at hash (see lib/sessionAccount.ts).
+
+// GET /api/bots/account
+router.get("/account", async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const session = await getBotSession("cindy");
+    if (!session) {
+      res.json({ success: true, connected: false, account: null, usedBy: BOTS_USING_SESSION });
+      return;
+    }
+    res.json({ success: true, connected: true, savedAt: session.saved_at, account: accountForSession(session), usedBy: BOTS_USING_SESSION });
+  } catch (err) {
+    console.error("[Bots] GET account failed:", err);
+    res.status(500).json({ error: "Failed to read the connected account" });
+  }
+});
+
+// POST /api/bots/account — body comes from the extension's LI_ACCOUNT answer
+router.post("/account", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const body = req.body ?? {};
+    const liAtHash = typeof body.liAtHash === "string" ? body.liAtHash : "";
+    if (!/^[a-f0-9]{8}$/i.test(liAtHash) || !(typeof body.name === "string" && body.name.trim())) {
+      res.status(400).json({ error: "name and liAtHash are required." });
+      return;
+    }
+    const result = await storeSessionAccount(body, liAtHash, "extension");
+    if (result === "no-session") { res.status(404).json({ error: "No LinkedIn session is connected." }); return; }
+    if (result === "mismatch") {
+      res.status(409).json({ error: "browser-account-differs", message: "The LinkedIn account open in this browser is not the one saved for the bots." });
+      return;
+    }
+    if (result === "invalid") { res.status(400).json({ error: "name and liAtHash are required." }); return; }
+    res.json({ success: true });
+  } catch (err) {
+    console.error("[Bots] POST account failed:", err);
+    res.status(500).json({ error: "Failed to save the connected account" });
   }
 });
 
@@ -139,6 +183,11 @@ router.patch(
       const previous = await getBotSession(botName);
       const previousHash = shortSessionHash(previous?.extra_data?.rawCookies ?? previous?.raw_cookies);
       const wasActive = previous?.status === "active";
+      // Same li_at saved again ("Replace in DB" on an unchanged login): keep the
+      // account details, which belong to this exact session.
+      if (previousHash && previousHash === shortSessionHash(rawCookies) && previous?.extra_data?.account) {
+        extra.account = previous.extra_data.account;
+      }
 
       // Replace the stored LinkedIn session (single row, see saveLinkedInSession)
       const sessionId = await saveLinkedInSession({ rawCookies, extra, savedAt, status: status ?? "active" });
@@ -149,6 +198,10 @@ router.patch(
         const g = globalThis as any;
         g.cindy_inbox_sessionSuspended = false;
         broadcastSSE("session-renewed", { botName, sessionType });
+      } else if ((status ?? "active") === "active") {
+        // The user just confirmed this login is live: clear any stale
+        // "session expired" banner even though the cookie didn't change.
+        await resolveSessionAlert(botName);
       }
 
       res.json({ success: true, message: verified ? `LinkedIn session saved for ${name}` : "LinkedIn session saved (could not verify it with LinkedIn from the server — it will be checked on first use)", id: sessionId, verified });

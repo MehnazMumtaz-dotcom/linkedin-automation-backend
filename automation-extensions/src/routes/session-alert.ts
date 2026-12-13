@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { supabase, getBotId } from "../lib/supabase";
+import { currentSessionState } from "../lib/sessionAlert";
 
 const router = Router();
 
@@ -7,6 +8,18 @@ const router = Router();
 const BOT_SESSION_TYPES: Record<string, string> = {
   cindy:  "li_session",
 };
+
+// GET /api/session-alert/state — the authoritative "is the session expired?" answer
+// the UI re-checks after a tab was in the background or an SSE event arrived.
+router.get("/state", async (_req: Request, res: Response) => {
+  try {
+    const state = await currentSessionState();
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, ...state, checkedAt: new Date().toISOString() });
+  } catch (err) {
+    return res.status(503).json({ success: false, error: err instanceof Error ? err.message : "Unknown error" });
+  }
+});
 
 // GET /api/session-alert — returns pending session alerts
 router.get("/", async (_req: Request, res: Response) => {

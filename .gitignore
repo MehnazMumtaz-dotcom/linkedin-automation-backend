@@ -7,3 +7,6 @@ GEMINI.md
 # Local diagnostics and Supabase CLI state
 linkedin-audit.log
 supabase/.temp/
+
+# Local debug dumps contain real LinkedIn data; never commit them
+automation-python/graphql_debug.json
