@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeNextScheduledAt, isLinkedInMessageTarget, markReadRepliesReplied, renderTemplate } from "./followUps";
+import { computeNextScheduledAt, isLinkedInMessageTarget, markReadRepliesReplied, renderTemplate, shouldStartFollowUp, startFollowUpChain } from "./followUps";
 import { supabase } from "./supabase";
 
 test("only LinkedIn conversation or profile URNs can be messaged by the extension", () => {
@@ -48,6 +48,35 @@ test("a reply already read on LinkedIn stops the chain, an older message does no
     ]);
     assert.deepEqual(names, ["Ava"]);
     assert.deepEqual(updated, ["r1"]);
+  } finally {
+    (supabase as any).from = original;
+  }
+});
+
+test("rules match the sent reply, and an answered chain restarts for a new reply", async () => {
+  let restarted: any;
+  const original = (supabase as any).from;
+  (supabase as any).from = (table: string) => {
+    let statuses: string[] = [];
+    const q: any = {
+      select: () => q, eq: () => q, limit: () => q,
+      in: (_column: string, values: string[]) => ((statuses = values), q),
+      update: (fields: any) => ((restarted = fields), q),
+      maybeSingle: async () => ({ data: table === "bots" ? { id: "bot" } : null, error: null }),
+      single: async () => ({ data: { id: "bot" }, error: null }),
+      then: (done: (result: unknown) => void) => done({
+        data: table === "follow_up_rules" ? [{ value: "let me know" }] : statuses.includes("replied") ? [{ id: "r1" }] : [{ id: "bot" }],
+        error: null,
+      }),
+    };
+    return q;
+  };
+  try {
+    assert.equal(await shouldStartFollowUp("cindy", "Sure. Let me know what you need.", ["how do I start?"]), true);
+    assert.equal(await shouldStartFollowUp("cindy", "Sure, happy to help.", ["how do I start?"]), false);
+    assert.equal(await startFollowUpChain("cindy", "conv-1", "Ava", "Let me know.", "m2"), "restarted");
+    assert.equal(restarted.status, "active");
+    assert.equal(restarted.follow_ups_sent, 0);
   } finally {
     (supabase as any).from = original;
   }

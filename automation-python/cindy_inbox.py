@@ -857,7 +857,8 @@ def _register_follow_up(
             "let me confirm this for you" in reply_text.lower()
             or "##ESCALATE##" in reply_text
         )
-        text_to_match = " ".join(m for m in incoming_user_messages if m) or reply_text
+        # Rules match the sent reply (as the Reply Rules tab says) or the incoming message.
+        text_to_match = "\n".join(m for m in [reply_text, *incoming_user_messages] if m)
 
         if not is_escalation and not _message_matches_follow_up_rule(text_to_match):
             print(f"[cindy][followup] No follow-up registered for {sender_name} — no rule match", file=sys.stderr, flush=True)
@@ -865,12 +866,6 @@ def _register_follow_up(
 
         sb = _get_supabase()
         bot_id = _get_cindy_bot_id()
-
-        # Block if already replied
-        replied = sb.from_("follow_up_records").select("id").eq("bot_id", bot_id).eq("user_id", conversation_urn).eq("status", "replied").limit(1).execute()
-        if replied.data:
-            print(f"[cindy][followup] Skipping follow-up — {sender_name} already replied", file=sys.stderr, flush=True)
-            return False
 
         now = datetime.now(timezone.utc).isoformat()
         first_wait_hours = FOLLOWUP_HOURS[0]
@@ -885,8 +880,8 @@ def _register_follow_up(
         ).isoformat()
         msg_id = f"msg_{int(time.time() * 1000)}"
 
-        # Upsert: reset existing active/paused or insert new
-        existing = sb.from_("follow_up_records").select("id").eq("bot_id", bot_id).eq("user_id", conversation_urn).in_("status", ["active", "paused"]).limit(1).execute()
+        # Restart an earlier chain for this new reply, or insert one
+        existing = sb.from_("follow_up_records").select("id").eq("bot_id", bot_id).eq("user_id", conversation_urn).in_("status", ["active", "paused", "replied", "completed"]).limit(1).execute()
         if existing.data:
             sb.from_("follow_up_records").update({
                 "user_name": sender_name, "original_message_id": msg_id,

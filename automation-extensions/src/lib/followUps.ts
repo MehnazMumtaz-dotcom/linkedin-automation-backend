@@ -116,31 +116,27 @@ export async function markReadRepliesReplied(botName: string, messages: Array<{ 
 }
 
 /**
- * Same rule as the Python engine: start a follow-up chain only when Cindy's
- * reply was an escalation hand-off, or the prospect's message matches an
- * enabled follow-up rule.
+ * Start a follow-up chain when Cindy's reply was an escalation hand-off, or an
+ * enabled rule appears in the sent reply (as the Reply Rules tab says) or in
+ * the prospect's message. Python has the same rule (cindy_inbox.py).
  */
 export async function shouldStartFollowUp(botName: string, replyText: string, prospectMessages: string[]): Promise<boolean> {
   const lowerReply = replyText.toLowerCase();
   if (lowerReply.includes("let me confirm this for you") || replyText.includes("##ESCALATE##")) return true;
   const botId = await getBotId(botName);
   const { data: rules } = await supabase.from("follow_up_rules").select("value").eq("bot_id", botId).eq("enabled", true);
-  const text = (prospectMessages.filter(Boolean).join(" ") || replyText).toLowerCase();
+  const text = [replyText, ...prospectMessages].filter(Boolean).join("\n").toLowerCase();
   return (rules ?? []).some((rule: any) => typeof rule.value === "string" && rule.value.trim() && text.includes(rule.value.toLowerCase()));
 }
 
 /**
  * Starts (or restarts) the follow-up chain for a conversation after Cindy
  * replied. Keyed by conversation URN, like the Python engine, so the extension
- * can send the follow-up into the same thread. Skips people who already replied.
+ * can send the follow-up into the same thread. An earlier answered or finished
+ * chain starts again for the new reply; a manually stopped one is left alone.
  */
-export async function startFollowUpChain(botName: string, conversationUrn: string, userName: string, replyText: string, messageId: string): Promise<"started" | "restarted" | "already-replied"> {
+export async function startFollowUpChain(botName: string, conversationUrn: string, userName: string, replyText: string, messageId: string): Promise<"started" | "restarted"> {
   const botId = await getBotId(botName);
-  const { data: replied } = await supabase
-    .from("follow_up_records").select("id")
-    .eq("bot_id", botId).eq("user_id", conversationUrn).eq("status", "replied").limit(1);
-  if (replied?.length) return "already-replied";
-
   const { data: firstTemplate } = await supabase
     .from("follow_up_templates").select("delay_in_hours")
     .eq("bot_id", botId).eq("follow_up_number", 1).maybeSingle();
@@ -160,7 +156,7 @@ export async function startFollowUpChain(botName: string, conversationUrn: strin
 
   const { data: existing } = await supabase
     .from("follow_up_records").select("id")
-    .eq("bot_id", botId).eq("user_id", conversationUrn).in("status", ["active", "paused"]).limit(1);
+    .eq("bot_id", botId).eq("user_id", conversationUrn).in("status", ["active", "paused", "replied", "completed"]).limit(1);
   if (existing?.length) {
     await supabase.from("follow_up_records").update(fields).eq("id", existing[0].id);
     return "restarted";

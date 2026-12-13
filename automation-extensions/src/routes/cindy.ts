@@ -11,7 +11,8 @@ import { expireCindyLinkedInSession, isKnownFailedLinkedInSession, rememberFaile
 import { writeLinkedInAudit } from "../lib/linkedinAudit";
 import { inboxConversationUrns, inboxViewerAccount, parseUnread } from "../lib/cindyInbox";
 import { storeSessionAccount } from "../lib/sessionAccount";
-import { claimInboxThreads, listScope } from "../lib/accountScope";
+import { claimInboxThreads, currentAccountUrn, listScope, normalizeAccountUrn } from "../lib/accountScope";
+import { inTurn, triageUnread } from "../lib/triage";
 import { requireApiKey } from "../middleware/auth";
 
 const router = Router();
@@ -780,6 +781,20 @@ async function openEscalationThreads(): Promise<Set<string>> {
   return new Set((data ?? []).map((row: any) => row.conversations?.external_conversation_id).filter(Boolean));
 }
 
+/** Puts messages that need a person into Escalations and marks them handled. */
+async function handOver(message: { conversationUrn: string; senderName: string; senderUrn: string }, escalated: MessagePart[], reason: string): Promise<void> {
+  await createEscalation({ conversationId: message.conversationUrn, senderName: message.senderName, lastMessage: joinText(escalated), reason });
+  const conversationId = await getOrCreateConversation("cindy", message.conversationUrn, message.senderUrn, message.senderName);
+  for (const part of escalated) {
+    if (await markMessageProcessed("cindy", part.messageId, message.conversationUrn)) {
+      await appendMessage(conversationId, "prospect", part.text, "linkedin_inbox");
+    }
+  }
+}
+
+/** Unread messages already judged safe to auto-reply (until the server restarts). */
+const answerableMessages = new Set<string>();
+
 router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
   try {
     const rawInbox = req.body?.rawInbox;
@@ -789,7 +804,23 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
     console.info("[cindy][relay] Structural summary", parsed.summary);
     const viewer = await rememberInboxOwner(rawInbox, viewerUrn, req.body?.liAtHash);
     if (req.query.preview === "1" || req.body?.preview === true) {
-      res.json({ success: true, unread: parsed.unread, awaitingReply: parsed.awaitingReply, totalFetched: parsed.unread.length, checkedAt: new Date().toISOString(), summary: parsed.summary, viewer });
+      // Escalate straight away, so the inbox shows it before anyone clicks Auto-Reply.
+      // Only for the account the bots are connected to.
+      let unread = parsed.unread;
+      if (normalizeAccountUrn(viewerUrn) === (await currentAccountUrn())) {
+        try {
+          unread = await inTurn(() => triageUnread<(typeof parsed.unread)[number]>(parsed.unread, {
+            isProcessed: (id) => isMessageProcessed("cindy", id),
+            plan: planCindyReply,
+            handOver,
+            openThreads: openEscalationThreads,
+            onError: (name, err) => relayLog(`Could not check ${name}'s message: ${err instanceof Error ? err.message : "unknown error"}`, "error"),
+          }, answerableMessages));
+        } catch (err) {
+          console.warn("[cindy][relay] triage failed:", err instanceof Error ? err.message : err);
+        }
+      }
+      res.json({ success: true, unread, awaitingReply: parsed.awaitingReply, totalFetched: unread.length, checkedAt: new Date().toISOString(), summary: parsed.summary, viewer });
       return;
     }
 
@@ -825,16 +856,17 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
     for (const message of batch) {
       // Skipped messages stay unprocessed, so the next run tries them again.
       try {
-        const plan = await planCindyReply(message.parts, message.senderName);
-        if (plan.escalated.length) {
-          await createEscalation({ conversationId: message.conversationUrn, senderName: message.senderName, lastMessage: joinText(plan.escalated), reason: plan.reason });
-          const conversationId = await getOrCreateConversation("cindy", message.conversationUrn, message.senderUrn, message.senderName);
-          for (const part of plan.escalated) {
-            if (await markMessageProcessed("cindy", part.messageId, message.conversationUrn)) {
-              await appendMessage(conversationId, "prospect", part.text, "linkedin_inbox");
-            }
+        // Read again here: opening the inbox may have escalated a part meanwhile.
+        const plan = await inTurn(async () => {
+          const parts: MessagePart[] = [];
+          for (const part of message.parts) {
+            if (!(await isMessageProcessed("cindy", part.messageId))) parts.push(part);
           }
-        }
+          if (!parts.length) return { answered: [] as MessagePart[], escalated: [] as MessagePart[], reply: "", reason: "" };
+          const planned = await planCindyReply(parts, message.senderName);
+          if (planned.escalated.length) await handOver(message, planned.escalated, planned.reason);
+          return planned;
+        });
         if (!plan.answered.length) { waiting.add(message.senderName); continue; }
         if (plan.escalated.length) {
           partly.push(`${message.senderName}: ${plan.escalated.length} message(s) need human approval (see Escalations), replying to the other ${plan.answered.length}.`);
@@ -898,7 +930,7 @@ router.post("/relay/sent", requireApiKey, async (req: ExRequest, res: ExResponse
       await markFollowUpsReplied("cindy", [conversationUrn, senderUrn]);
       if (await shouldStartFollowUp("cindy", replyText, [messageText])) {
         followUp = await startFollowUpChain("cindy", conversationUrn, senderName || "Unknown", replyText, messageId);
-        if (followUp !== "already-replied") relayLog(`Follow-up chain ${followUp} for ${senderName || "prospect"}`, "info");
+        relayLog(`Follow-up chain ${followUp} for ${senderName || "prospect"}`, "info");
       }
     } catch (err) {
       console.warn("[cindy][relay] follow-up registration failed:", err instanceof Error ? err.message : err);
