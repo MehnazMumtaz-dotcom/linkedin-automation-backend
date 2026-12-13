@@ -53,19 +53,24 @@ test("a reply already read on LinkedIn stops the chain, an older message does no
   }
 });
 
-test("rules match the sent reply, and an answered chain restarts for a new reply", async () => {
-  let restarted: any;
+test("rules match the sent reply, and an answered chain is kept when a new one starts", async () => {
+  let inserted: any;
+  let updates = 0;
   const original = (supabase as any).from;
   (supabase as any).from = (table: string) => {
     let statuses: string[] = [];
     const q: any = {
-      select: () => q, eq: () => q, limit: () => q,
+      select: () => q, eq: () => q, limit: () => q, order: () => q,
       in: (_column: string, values: string[]) => ((statuses = values), q),
-      update: (fields: any) => ((restarted = fields), q),
+      update: () => (updates++, q),
+      insert: (row: any) => ((inserted = row), q),
       maybeSingle: async () => ({ data: table === "bots" ? { id: "bot" } : null, error: null }),
       single: async () => ({ data: { id: "bot" }, error: null }),
       then: (done: (result: unknown) => void) => done({
-        data: table === "follow_up_rules" ? [{ value: "let me know" }] : statuses.includes("replied") ? [{ id: "r1" }] : [{ id: "bot" }],
+        // The chat's only earlier record is an answered one.
+        data: table === "follow_up_rules" ? [{ value: "let me know" }]
+          : table === "follow_up_records" ? (statuses.includes("replied") ? [{ id: "r1" }] : [])
+          : [{ id: "bot" }],
         error: null,
       }),
     };
@@ -74,9 +79,10 @@ test("rules match the sent reply, and an answered chain restarts for a new reply
   try {
     assert.equal(await shouldStartFollowUp("cindy", "Sure. Let me know what you need.", ["how do I start?"]), true);
     assert.equal(await shouldStartFollowUp("cindy", "Sure, happy to help.", ["how do I start?"]), false);
-    assert.equal(await startFollowUpChain("cindy", "conv-1", "Ava", "Let me know.", "m2"), "restarted");
-    assert.equal(restarted.status, "active");
-    assert.equal(restarted.follow_ups_sent, 0);
+    assert.equal(await startFollowUpChain("cindy", "conv-1", "Ava", "Let me know.", "m2"), "started");
+    assert.equal(updates, 0, "the answered record is not touched");
+    assert.equal(inserted.status, "active");
+    assert.equal(inserted.follow_ups_sent, 0);
   } finally {
     (supabase as any).from = original;
   }

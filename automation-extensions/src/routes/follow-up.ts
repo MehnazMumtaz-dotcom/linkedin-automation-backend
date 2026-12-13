@@ -223,6 +223,13 @@ router.patch("/", async (req: Request, res: Response) => {
     }
 
     await supabase.from("follow_up_records").update(update).eq("id", id).eq("account_urn", scope.urn);
+    // A chat has a record per answered chain; only one may be sending at a time.
+    if (update.status === "active") {
+      await supabase.from("follow_up_records")
+        .update({ status: "stopped", manually_stopped_at: now, updated_at: now })
+        .eq("bot_id", row.bot_id).eq("user_id", row.user_id).eq("account_urn", scope.urn)
+        .in("status", ["active", "paused"]).neq("id", id);
+    }
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : "Unknown error" });

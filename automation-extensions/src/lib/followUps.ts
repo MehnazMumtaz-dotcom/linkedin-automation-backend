@@ -132,8 +132,8 @@ export async function shouldStartFollowUp(botName: string, replyText: string, pr
 /**
  * Starts (or restarts) the follow-up chain for a conversation after Cindy
  * replied. Keyed by conversation URN, like the Python engine, so the extension
- * can send the follow-up into the same thread. An earlier answered or finished
- * chain starts again for the new reply; a manually stopped one is left alone.
+ * can send the follow-up into the same thread. Only an open chain is restarted:
+ * answered and finished ones stay as history and the new reply gets its own.
  */
 export async function startFollowUpChain(botName: string, conversationUrn: string, userName: string, replyText: string, messageId: string): Promise<"started" | "restarted"> {
   const botId = await getBotId(botName);
@@ -156,7 +156,7 @@ export async function startFollowUpChain(botName: string, conversationUrn: strin
 
   const { data: existing } = await supabase
     .from("follow_up_records").select("id")
-    .eq("bot_id", botId).eq("user_id", conversationUrn).in("status", ["active", "paused", "replied", "completed"]).limit(1);
+    .eq("bot_id", botId).eq("user_id", conversationUrn).in("status", ["active", "paused"]).limit(1);
   if (existing?.length) {
     await supabase.from("follow_up_records").update(fields).eq("id", existing[0].id);
     return "restarted";

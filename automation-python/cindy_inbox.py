@@ -880,8 +880,8 @@ def _register_follow_up(
         ).isoformat()
         msg_id = f"msg_{int(time.time() * 1000)}"
 
-        # Restart an earlier chain for this new reply, or insert one
-        existing = sb.from_("follow_up_records").select("id").eq("bot_id", bot_id).eq("user_id", conversation_urn).in_("status", ["active", "paused", "replied", "completed"]).limit(1).execute()
+        # Restart an open chain, or insert one; answered chains stay as history
+        existing = sb.from_("follow_up_records").select("id").eq("bot_id", bot_id).eq("user_id", conversation_urn).in_("status", ["active", "paused"]).limit(1).execute()
         if existing.data:
             sb.from_("follow_up_records").update({
                 "user_name": sender_name, "original_message_id": msg_id,
