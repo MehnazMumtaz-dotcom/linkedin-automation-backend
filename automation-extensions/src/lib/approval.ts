@@ -38,3 +38,30 @@ export function resolveEscalation(rawReply: string, message: string, knowledge: 
     reason: tagged.join(" ").trim() || (topics.length ? `${topics.join(" / ")} question needs human approval` : "Cindy promised a team follow-up"),
   };
 }
+
+export type MessagePart = { messageId: string; text: string };
+
+/**
+ * Judges each message on its own: the ones needing a person are escalated, the
+ * rest still get one reply. `ask` returns the AI's answer to the given text.
+ */
+export async function planReply(parts: MessagePart[], knowledge: KnowledgeEntry[], ask: (text: string) => Promise<string>) {
+  const answered: MessagePart[] = [];
+  const escalated: MessagePart[] = [];
+  const answers: string[] = [];
+  const reasons = new Set<string>();
+  for (const part of parts) {
+    // Money and contract questions are certain, so they cost no AI call.
+    const raw = approvalTopics(part.text, knowledge).length ? "" : await ask(part.text);
+    const result = resolveEscalation(raw, part.text, knowledge);
+    if (result.escalate) { escalated.push(part); reasons.add(result.reason); }
+    else { answered.push(part); answers.push(result.reply); }
+  }
+  let reply = answers[0] ?? "";
+  if (answered.length > 1) {
+    const text = answered.map((part) => part.text).join("\n");
+    const combined = resolveEscalation(await ask(text), text, knowledge);
+    reply = combined.escalate || !combined.reply ? answers.join(" ") : combined.reply;
+  }
+  return { answered, escalated, reply, reason: [...reasons].join("; ") };
+}

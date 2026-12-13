@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveEscalation } from "./approval";
+import { planReply, resolveEscalation } from "./approval";
 
 const knowledge = [{ title: "Pricing and Contracts", content: "For questions about pricing, discounts, contracts, or payment details, Send Notification for Human Approval." }];
 
@@ -35,4 +35,22 @@ test("answers pricing when the Knowledge Base covers it without asking for appro
 
 test("escalates pricing when the Knowledge Base says nothing about it", () => {
   assert.equal(resolveEscalation("Happy to help!", "What is the price?", []).escalate, true);
+});
+
+test("answers the ordinary messages and escalates only the ones that need a person", async () => {
+  const parts = ["What are your pricing plans?", "Can you find clients?", "Share the contract terms", "Do you organize messages?"]
+    .map((text, index) => ({ messageId: `m${index}`, text }));
+  const asked: string[] = [];
+  const plan = await planReply(parts, knowledge, async (text) => { asked.push(text); return text.includes("\n") ? "Yes to both." : "Yes."; });
+  assert.deepEqual(plan.escalated.map((part) => part.messageId), ["m0", "m2"]);
+  assert.deepEqual(plan.answered.map((part) => part.messageId), ["m1", "m3"]);
+  assert.equal(plan.reply, "Yes to both.");
+  assert.ok(asked.every((text) => !/pricing|contract/.test(text)));
+});
+
+test("escalates a message the AI hands off and replies to nothing when all need a person", async () => {
+  const plan = await planReply([{ messageId: "m1", text: "Can we have a demo call?" }], knowledge, async () => "Let me check. ##ESCALATE## Demo request");
+  assert.equal(plan.answered.length, 0);
+  assert.equal(plan.reply, "");
+  assert.equal(plan.reason, "Demo request");
 });

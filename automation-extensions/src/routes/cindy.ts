@@ -2,7 +2,7 @@ import { Router, Request as ExRequest, Response as ExResponse } from "express";
 import OpenAI from "openai";
 import { randomUUID, randomBytes } from "crypto";
 import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, getBotSettings, mergeBotSettings, getCronIntervals } from "../lib/supabase";
-import { resolveEscalation } from "../lib/approval";
+import { planReply, type MessagePart } from "../lib/approval";
 import { applyFollowUpSent, dueFollowUps, markFollowUpsReplied, shouldStartFollowUp, startFollowUpChain } from "../lib/followUps";
 import { extractJsessionId, parseCookieString, getLinkedInCookies } from "../lib/linkedin";
 import { broadcastCronStatus, broadcastSSE } from "../lib/sseEmitter";
@@ -368,11 +368,16 @@ async function createEscalation(params: { conversationId: string; senderName: st
   // the conversation), so make sure the conversation row exists first —
   // otherwise the escalation was saved with conversation_id = null and the
   // Escalations tab could not link it to the chat.
-  await getOrCreateConversation("cindy", params.conversationId, "", params.senderName || "Unknown");
+  const conversationId = await getOrCreateConversation("cindy", params.conversationId, "", params.senderName || "Unknown");
+  // Keep the questions already waiting, so a newer one does not replace them.
+  const { data: open } = await supabase.from("escalations").select("last_message")
+    .eq("conversation_id", conversationId).in("status", ["pending", "reminded"])
+    .order("created_at", { ascending: false }).limit(1);
+  const lines = `${open?.[0]?.last_message ?? ""}\n${params.lastMessage}`.split("\n").filter((line) => line.trim());
   await findOrCreateEscalation("cindy", params.conversationId, {
     platform: "LinkedIn",
     senderName: params.senderName,
-    lastMessage: params.lastMessage,
+    lastMessage: [...new Set(lines)].join("\n"),
     reason: params.reason,
   });
 }
@@ -407,8 +412,8 @@ async function sendLinkedInMessage(
   };
 }
 
-/** Null means the message needs human approval: it was escalated and Cindy must not reply. */
-async function generateRelayReply(conversationUrn: string, messageText: string, senderName: string): Promise<string | null> {
+/** Decides what to answer and what to hand over, using the AI for ordinary messages. */
+async function planCindyReply(parts: MessagePart[], senderName: string) {
   const openaiKey = process.env.OPENAI_API_KEY;
   if (!openaiKey) throw new Error("OPENAI_API_KEY not configured.");
   const knowledge = await getKnowledgeBase("cindy");
@@ -422,20 +427,31 @@ async function generateRelayReply(conversationUrn: string, messageText: string, 
     + "RULE 3 — UNKNOWN BUSINESS QUESTION: For business questions (pricing, discounts, services, technical details) NOT in the Knowledge Base — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
     + "RULE 4 — KNOWN, NO ESCALATION: For business questions the Knowledge Base answers completely (no escalation instruction) — answer using KB content, no ##ESCALATE## needed.\n\n"
     + "IMPORTANT: ##ESCALATE## is stripped before sending — the prospect never sees it. When in doubt, escalate.";
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${openaiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 150, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: `Reply to this LinkedIn message from ${senderName}: ${messageText}` }] }),
+
+  const plan = await planReply(parts, knowledge, async (text) => {
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${openaiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 220, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: text.includes("\n")
+        ? `Write one reply that answers all of these LinkedIn messages from ${senderName}:\n${text}`
+        : `Reply to this LinkedIn message from ${senderName}: ${text}` }] }),
+    });
+    const data = await response.json() as any;
+    const answer = data.choices?.[0]?.message?.content?.trim() as string | undefined;
+    // Sending a filler reply would be worse than trying again on the next run.
+    if (!response.ok || !answer) throw new Error(`OpenAI gave no reply (HTTP ${response.status})`);
+    return answer;
   });
-  const data = await response.json() as any;
-  const rawReply = (data.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
-  const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
-  if (escalate) {
-    await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
-    return null;
-  }
-  return reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
+  return { ...plan, reply: plan.reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "") };
 }
+
+/** Well-formed {messageId, text} entries of a request body. */
+function messageParts(value: unknown): MessagePart[] {
+  return (Array.isArray(value) ? value : [])
+    .filter((part: any) => typeof part?.messageId === "string" && typeof part?.text === "string" && part.text.trim());
+}
+
+const joinText = (parts: MessagePart[]): string => parts.map((part) => part.text).join("\n");
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 
@@ -650,39 +666,21 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
     const openaiKey = process.env.OPENAI_API_KEY;
     if (!openaiKey) { res.status(500).json({ error: "OPENAI_API_KEY not configured." }); return; }
 
-    const knowledge = await getKnowledgeBase("cindy");
-    const knowledgeCtx = await getKnowledgeContext(knowledge);
-    const systemPrompt =
-      "You are Cindy, a professional LinkedIn assistant for Ammar Sharif at SparkoSol. Reply briefly, warmly and professionally. Keep replies under 3 sentences. No emojis.\n\n"
-      + knowledgeCtx
-      + "\n\n--- ESCALATION RULES (READ CAREFULLY) ---\n"
-      + "RULE 1 — SOCIAL CHAT: For greetings, small talk, pleasantries, or clearly personal/casual questions — respond naturally WITHOUT ##ESCALATE##.\n\n"
-      + "RULE 2 — KB SAYS ESCALATE: If a Knowledge Base entry for the topic says anything like 'Send Notification for Human Approval', 'notify', 'escalate', 'human review', or 'get back to you' — you MUST include ##ESCALATE## at the end: \"<your warm reply> ##ESCALATE## <short reason>\"\n\n"
-      + "RULE 3 — UNKNOWN BUSINESS QUESTION: For business questions (pricing, discounts, services, technical details) NOT in the Knowledge Base — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
-      + "RULE 4 — KNOWN, NO ESCALATION: For business questions the Knowledge Base answers completely (no escalation instruction) — answer using KB content, no ##ESCALATE## needed.\n\n"
-      + "IMPORTANT: ##ESCALATE## is stripped before sending — the prospect never sees it. When in doubt, escalate.";
-
-    const aiRes = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${openaiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 150, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: `Reply to this LinkedIn message from ${senderName}: ${messageText}` }] }),
-    });
-    const aiData = await aiRes.json() as any;
-    const rawReply = (aiData.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
-
-    const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
-    if (escalate) {
-      await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
-      res.json({ success: true, escalated: true, reason, reply: "", sent: false });
+    const sentParts = messageParts(req.body.parts);
+    const plan = await planCindyReply(sentParts.length ? sentParts : [{ messageId: "", text: messageText }], senderName || "LinkedIn User");
+    if (plan.escalated.length) {
+      await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: joinText(plan.escalated), reason: plan.reason });
+    }
+    if (!plan.answered.length) {
+      res.json({ success: true, escalated: true, reason: plan.reason, reply: "", sent: false });
       return;
     }
-
-    const replyText = reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
+    const replyText = plan.reply;
 
     // The default flow only generates text here. The extension relays the actual
     // browser-tab send and then calls /relay/sent to persist the result.
     if (autoSend === false || !allowServerLinkedIn) {
-      res.json({ success: true, reply: replyText, sent: false, requiresRelay: !allowServerLinkedIn, conversationUrn });
+      res.json({ success: true, reply: replyText, sent: false, requiresRelay: !allowServerLinkedIn, conversationUrn, answered: plan.answered, escalatedCount: plan.escalated.length });
       return;
     }
 
@@ -805,26 +803,38 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
 
     const pending: typeof parsed.unread = [];
     for (const message of parsed.unread) {
-      if (!(await isMessageProcessed("cindy", message.messageId))) pending.push(message);
+      // Only what has not been answered or escalated before.
+      const parts: MessagePart[] = [];
+      for (const part of message.parts.slice(-10)) {
+        if (!(await isMessageProcessed("cindy", part.messageId))) parts.push(part);
+      }
+      if (parts.length) pending.push({ ...message, parts });
     }
     const batch = pending.slice(0, MAX_REPLIES_PER_RUN);
-    const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
+    const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string; parts: MessagePart[] }> = [];
     // Unread messages already handed to a person on an earlier run.
     const openThreads = await openEscalationThreads();
-    const waiting = new Set(parsed.unread.filter((m) => !pending.includes(m) && openThreads.has(m.conversationUrn)).map((m) => m.senderName));
+    const answeringNow = new Set(pending.map((m) => m.conversationUrn));
+    const waiting = new Set(parsed.unread.filter((m) => !answeringNow.has(m.conversationUrn) && openThreads.has(m.conversationUrn)).map((m) => m.senderName));
+    const partly: string[] = [];
     for (const message of batch) {
       // Skipped messages stay unprocessed, so the next run tries them again.
       try {
-        const replyText = await generateRelayReply(message.conversationUrn, message.messageText, message.senderName);
-        if (replyText !== null) {
-          toSend.push({ ...message, replyText });
-          continue;
-        }
-        if (await markMessageProcessed("cindy", message.messageId, message.conversationUrn)) {
+        const plan = await planCindyReply(message.parts, message.senderName);
+        if (plan.escalated.length) {
+          await createEscalation({ conversationId: message.conversationUrn, senderName: message.senderName, lastMessage: joinText(plan.escalated), reason: plan.reason });
           const conversationId = await getOrCreateConversation("cindy", message.conversationUrn, message.senderUrn, message.senderName);
-          await appendMessage(conversationId, "prospect", message.messageText, "linkedin_inbox");
+          for (const part of plan.escalated) {
+            if (await markMessageProcessed("cindy", part.messageId, message.conversationUrn)) {
+              await appendMessage(conversationId, "prospect", part.text, "linkedin_inbox");
+            }
+          }
         }
-        waiting.add(message.senderName);
+        if (!plan.answered.length) { waiting.add(message.senderName); continue; }
+        if (plan.escalated.length) {
+          partly.push(`${message.senderName}: ${plan.escalated.length} message(s) need human approval (see Escalations), replying to the other ${plan.answered.length}.`);
+        }
+        toSend.push({ ...message, messageId: plan.answered[plan.answered.length - 1].messageId, messageText: joinText(plan.answered), parts: plan.answered, replyText: plan.reply });
       } catch (err) {
         relayLog(`Could not prepare a reply for ${message.senderName}: ${err instanceof Error ? err.message : "unknown error"}`, "error");
       }
@@ -842,6 +852,7 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
         + (followUps.length ? `, ${followUps.length} follow-up(s) due` : ""),
       "info",
     );
+    for (const line of partly) relayLog(line, "info");
     if (waiting.size) {
       relayLog(`Waiting for human approval: ${[...waiting].join(", ")}. Cindy will not reply to this — see the Escalations tab.`, "info");
     }
@@ -866,7 +877,13 @@ router.post("/relay/sent", requireApiKey, async (req: ExRequest, res: ExResponse
     relayLog(`Replied to ${senderName || "a prospect"}`, "success");
 
     const conversationId = await getOrCreateConversation("cindy", conversationUrn, senderUrn || "", senderName || "Unknown");
-    await appendMessage(conversationId, "prospect", messageText, "linkedin_inbox");
+    const parts = messageParts(req.body.parts);
+    for (const part of parts) {
+      if (part.messageId !== messageId) await markMessageProcessed("cindy", part.messageId, conversationUrn);
+    }
+    for (const text of parts.length ? parts.map((part) => part.text) : [messageText]) {
+      await appendMessage(conversationId, "prospect", text, "linkedin_inbox");
+    }
     await appendMessage(conversationId, "cindy", replyText, "cindy_auto");
 
     // The prospect wrote, so any earlier chain is answered; then start a new

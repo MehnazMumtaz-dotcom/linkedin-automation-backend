@@ -7,6 +7,8 @@ export type CindyUnread = {
   deliveredAt: number;
   status: "unread" | "read";
   messageId: string;
+  /** Every unread message, oldest first; the last one is `messageId`. */
+  parts: Array<{ messageId: string; text: string }>;
 };
 
 /** Read conversations whose latest message is from the other person — shown in the UI only, never auto-answered. */
@@ -97,10 +99,20 @@ export function parseUnread(rawJson: unknown, viewerUrn: string, now = Date.now(
       .find((value): value is string => typeof value === "string" && value.startsWith("urn:li:msg_conversation:"));
     const conversationUrn = canonicalConversationUrn ?? conversation.backendUrn ?? conversation.entityUrn;
     if (typeof conversationUrn !== "string" || !conversationUrn) { excluded.invalidConversation += 1; return []; }
+    const messageId = String(latest.entityUrn ?? latest.backendUrn ?? `${conversationUrn}:${latest.deliveredAt ?? "latest"}`);
+    // Earlier unread messages from the same person (LinkedIn's inbox alone has
+    // only the latest; the extension adds the rest of the chat).
+    const parts = [{ messageId, text: String(messageText) }];
+    for (const earlier of messages.slice(1) as any[]) {
+      const from = earlier?.actor?.hostIdentityUrn ?? earlier?.sender?.hostIdentityUrn ?? "";
+      if (parts.length >= unreadCount || profileUrn(from) === viewerUrn) break;
+      const text = String(earlier?.body?.text ?? "");
+      if (text.trim()) parts.unshift({ messageId: String(earlier.entityUrn ?? earlier.backendUrn ?? `${conversationUrn}:${earlier.deliveredAt}`), text });
+    }
     return [{
-      conversationUrn, unreadCount, messageText: String(messageText), senderName,
+      conversationUrn, unreadCount, messageText: parts.map((part) => part.text).join("\n"), senderName,
       senderUrn: String(actorUrn), deliveredAt: Number(latest.deliveredAt ?? Date.now()), status: "unread",
-      messageId: String(latest.entityUrn ?? latest.backendUrn ?? `${conversationUrn}:${latest.deliveredAt ?? "latest"}`),
+      messageId, parts,
     }];
   });
   awaitingReply.sort((a, b) => b.deliveredAt - a.deliveredAt);
@@ -134,6 +146,7 @@ function toMessage(conversation: Record<string, any>, viewerUrn: string, unreadC
     conversationUrn, unreadCount, messageText: String(messageText), senderName,
     senderUrn: String(actorUrn), deliveredAt, status,
     messageId: String(latest.entityUrn ?? latest.backendUrn ?? `${conversationUrn}:${deliveredAt}`),
+    parts: [{ messageId: String(latest.entityUrn ?? latest.backendUrn ?? `${conversationUrn}:${deliveredAt}`), text: String(messageText) }],
   };
 }
 

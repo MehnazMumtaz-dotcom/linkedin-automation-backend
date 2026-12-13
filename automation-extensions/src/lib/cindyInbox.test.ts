@@ -126,3 +126,20 @@ test("sponsored messages from a person and archived chats are not treated as inb
   assert.equal(count({ contentMetadata: { conversationAdContent: {} } }), 0);
   assert.equal(count({ disabledFeatures: [{ disabledFeature: "REPLY" }] }), 0);
 });
+
+test("shows every unread message of a chat, not only the latest", () => {
+  const viewer = "urn:li:fsd_profile:VIEWER1";
+  const message = (id: string, text: string, at: number, from = "urn:li:fsd_profile:other") => ({
+    entityUrn: id, deliveredAt: at, body: { text }, actor: { hostIdentityUrn: from, participantType: { member: { firstName: { text: "Ava" } } } },
+  });
+  const now = Date.now();
+  const elements = [message("m4", "price?", now), message("m1", "old", now - 4000), message("m3", "modules?", now - 1000), message("m2", "hello", now - 2000), message("m0", "our reply", now - 3000, viewer)];
+  const parse = (unreadCount: number) => parseUnread({ data: { messengerConversationsBySyncToken: { elements: [
+    { read: false, unreadCount, entityUrn: "urn:li:msg_conversation:(a,1)", messages: { elements } },
+  ] } } }, viewer).unread[0];
+  assert.equal(parse(5).messageText, "hello\nmodules?\nprice?");
+  assert.deepEqual(parse(5).parts.map((part) => part.messageId), ["m2", "m3", "m4"]);
+  assert.equal(parse(5).messageId, "m4");
+  assert.equal(parse(2).messageText, "modules?\nprice?");
+  assert.equal(parse(1).messageText, "price?");
+});
