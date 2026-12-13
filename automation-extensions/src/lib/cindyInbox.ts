@@ -44,6 +44,12 @@ function isSystemOrPromo(conversation: Record<string, any>, latest: Record<strin
     .filter((value): value is string => typeof value === "string")
     .join(" ").toLowerCase();
   if (/sponsor|inmail.?sponsor|promotion|advertis/.test(category)) return true;
+  // Sponsored messages can carry a person's name but are ads: LinkedIn archives
+  // them and switches replying off. Archived and spam chats are not in the inbox.
+  if (categories.some((value) => value === "ARCHIVE" || value === "SPAM")) return true;
+  if (record(conversation.contentMetadata)?.conversationAdContent) return true;
+  const disabled = Array.isArray(conversation.disabledFeatures) ? conversation.disabledFeatures : [];
+  if (disabled.some((feature: any) => feature?.disabledFeature === "REPLY")) return true;
   const participant = record(latest.actor?.participantType ?? latest.sender?.participantType);
   if (participant && (participant.organization || participant.company || participant.page)) return true;
   const senderUrn = String(latest.actor?.hostIdentityUrn ?? latest.sender?.hostIdentityUrn ?? "");

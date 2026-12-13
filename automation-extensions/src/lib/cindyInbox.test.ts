@@ -112,3 +112,17 @@ test("inboxViewerAccount reads the mailbox owner's own participant entry", () =>
   evil.data.messengerConversationsBySyncToken.elements[0].conversationParticipants[1].participantType.member.profilePicture.rootUrl = "https://evil.example/";
   assert.equal(inboxViewerAccount(evil, viewer)?.pictureUrl, "");
 });
+
+test("sponsored messages from a person and archived chats are not treated as inbox messages", () => {
+  const viewer = "urn:li:fsd_profile:VIEWER1";
+  const chat = (extra: Record<string, unknown>) => ({
+    read: false, unreadCount: 1, entityUrn: "urn:li:msg_conversation:(a,1)", categories: ["INBOX", "PRIMARY_INBOX"], ...extra,
+    messages: { elements: [{ deliveredAt: Date.now(), body: { text: "hello" }, actor: { hostIdentityUrn: "urn:li:fsd_profile:other", participantType: { member: { firstName: { text: "Ava" } } } } }] },
+  });
+  const count = (extra: Record<string, unknown>) => parseUnread({ data: { messengerConversationsBySyncToken: { elements: [chat(extra)] } } }, viewer).unread.length;
+  assert.equal(count({}), 1);
+  assert.equal(count({ disabledFeatures: [{ disabledFeature: "REPLY_TO_MESSAGE" }] }), 1);
+  assert.equal(count({ categories: ["ARCHIVE", "INMAIL"] }), 0);
+  assert.equal(count({ contentMetadata: { conversationAdContent: {} } }), 0);
+  assert.equal(count({ disabledFeatures: [{ disabledFeature: "REPLY" }] }), 0);
+});

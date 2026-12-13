@@ -407,7 +407,8 @@ async function sendLinkedInMessage(
   };
 }
 
-async function generateRelayReply(conversationUrn: string, messageText: string, senderName: string): Promise<string> {
+/** Null means the message needs human approval: it was escalated and Cindy must not reply. */
+async function generateRelayReply(conversationUrn: string, messageText: string, senderName: string): Promise<string | null> {
   const openaiKey = process.env.OPENAI_API_KEY;
   if (!openaiKey) throw new Error("OPENAI_API_KEY not configured.");
   const knowledge = await getKnowledgeBase("cindy");
@@ -429,7 +430,10 @@ async function generateRelayReply(conversationUrn: string, messageText: string, 
   const data = await response.json() as any;
   const rawReply = (data.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
   const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
-  if (escalate) await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
+  if (escalate) {
+    await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
+    return null;
+  }
   return reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 }
 
@@ -667,7 +671,11 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
     const rawReply = (aiData.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
 
     const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
-    if (escalate) await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
+    if (escalate) {
+      await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
+      res.json({ success: true, escalated: true, reason, reply: "", sent: false });
+      return;
+    }
 
     const replyText = reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 
@@ -762,6 +770,17 @@ async function rememberInboxOwner(rawInbox: unknown, viewerUrn: string, browserL
   }
 }
 
+/** Conversation URNs that have an escalation still waiting for a person. */
+async function openEscalationThreads(): Promise<Set<string>> {
+  const { data, error } = await supabase
+    .from("escalations")
+    .select("conversations(external_conversation_id)")
+    .eq("bot_id", await getBotId("cindy"))
+    .in("status", ["pending", "reminded"]);
+  if (error) throw new Error(`Could not read open escalations: ${error.message}`);
+  return new Set((data ?? []).map((row: any) => row.conversations?.external_conversation_id).filter(Boolean));
+}
+
 router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExResponse): Promise<void> => {
   try {
     const rawInbox = req.body?.rawInbox;
@@ -790,10 +809,22 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
     }
     const batch = pending.slice(0, MAX_REPLIES_PER_RUN);
     const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
+    // Unread messages already handed to a person on an earlier run.
+    const openThreads = await openEscalationThreads();
+    const waiting = new Set(parsed.unread.filter((m) => !pending.includes(m) && openThreads.has(m.conversationUrn)).map((m) => m.senderName));
     for (const message of batch) {
       // Skipped messages stay unprocessed, so the next run tries them again.
       try {
-        toSend.push({ ...message, replyText: await generateRelayReply(message.conversationUrn, message.messageText, message.senderName) });
+        const replyText = await generateRelayReply(message.conversationUrn, message.messageText, message.senderName);
+        if (replyText !== null) {
+          toSend.push({ ...message, replyText });
+          continue;
+        }
+        if (await markMessageProcessed("cindy", message.messageId, message.conversationUrn)) {
+          const conversationId = await getOrCreateConversation("cindy", message.conversationUrn, message.senderUrn, message.senderName);
+          await appendMessage(conversationId, "prospect", message.messageText, "linkedin_inbox");
+        }
+        waiting.add(message.senderName);
       } catch (err) {
         relayLog(`Could not prepare a reply for ${message.senderName}: ${err instanceof Error ? err.message : "unknown error"}`, "error");
       }
@@ -805,11 +836,15 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
 
     const deferred = pending.length - batch.length;
     relayLog(
-      `Inbox checked (${trigger}): ${parsed.unread.length} unread, ${toSend.length} new to answer`
+      `Inbox checked (${trigger}): `
+        + (parsed.unread.length ? `${parsed.unread.length} unread, ${toSend.length} to answer` : "no unread messages — nothing to reply to")
         + (deferred > 0 ? `, ${deferred} left for the next run` : "")
         + (followUps.length ? `, ${followUps.length} follow-up(s) due` : ""),
       "info",
     );
+    if (waiting.size) {
+      relayLog(`Waiting for human approval: ${[...waiting].join(", ")}. Cindy will not reply to this — see the Escalations tab.`, "info");
+    }
     res.json({ success: true, toSend, followUps, summary: parsed.summary });
   } catch (err) {
     relayLog(`Could not prepare replies: ${err instanceof Error ? err.message : "unknown error"}`, "error");

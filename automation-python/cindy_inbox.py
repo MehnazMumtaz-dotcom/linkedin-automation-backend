@@ -579,8 +579,6 @@ def _get_knowledge_context() -> str:
 # ─── Human approval ───────────────────────────────────────────────────────────
 # Same rule as the Node backend (src/lib/approval.ts): the AI sometimes forgets
 # ##ESCALATE##, so money and contract questions are also checked here.
-HOLDING_REPLY = "Thank you for your interest! Let me confirm this for you — our team will follow up shortly."
-
 _APPROVAL_TOPICS = [
     (name, re.compile(pattern, re.I)) for name, pattern in (
         ("Pricing", r"\b(pric(e|es|ed|ing)|costs?|how much|quot(e|ation)|fees?|your rates?|rate card)\b"),
@@ -612,7 +610,7 @@ def _resolve_escalation(raw_reply: str, message: str, knowledge_ctx: str) -> tup
     reason = tag_reason.strip() or (
         f"{' / '.join(topics)} question needs human approval" if topics else "Cindy promised a team follow-up"
     )
-    return (visible if handed_off and visible else HOLDING_REPLY), True, reason
+    return "", True, reason
 
 
 # ─── AI reply generation ──────────────────────────────────────────────────────
@@ -697,7 +695,7 @@ def _notify_node(event_type: str, bot_name: str = "cindy", platform: str = "Link
 
 # ─── Escalation ───────────────────────────────────────────────────────────────
 
-def _create_escalation(conversation_id: str, sender_name: str, last_message: str, reason: str, sender_id: str = "") -> None:
+def _create_escalation(conversation_id: str, sender_name: str, last_message: str, reason: str, sender_id: str = "") -> bool:
     """
     Create or skip duplicate escalation.
     Ensures the conversation row exists first so escalations.conversation_id FK is satisfied.
@@ -734,7 +732,7 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
                     ).eq("id", existing.data[0]["id"]).execute()
                     print(f"[cindy][escalation] Updated open escalation for {sender_name}", file=sys.stderr, flush=True)
                     _notify_node("escalation", "cindy", "LinkedIn", {"senderName": sender_name, "reason": reason})
-                return
+                return True
 
         sb.from_("escalations").insert({
             **_owner_fields(),
@@ -748,10 +746,12 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
         }).execute()
         print(f"[cindy][escalation] ✓ Created for {sender_name}: {reason}", file=sys.stderr, flush=True)
         _notify_node("escalation", "cindy", "LinkedIn", {"senderName": sender_name, "reason": reason})
+        return True
     except Exception as e:
         print(f"[cindy][escalation] ERROR: {e}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         # Still fire SSE so frontend badge updates; the poll will confirm DB state
         _notify_node("escalation", "cindy", "LinkedIn", {"senderName": sender_name, "reason": reason})
+        return False
 
 
 # ─── Session alerts ────────────────────────────────────────────────────────────
@@ -1503,8 +1503,12 @@ async def _cron_tick_async(force: bool = False) -> None:
                     )
 
                     if needs_escalation:
-                        _create_escalation(conversation_urn, sender_name, message_text, escalation_reason, sender_urn)
-                        add_log(f"Escalated {sender_name}: {escalation_reason}", "info")
+                        # A person answers these; Cindy only hands them over.
+                        if _create_escalation(conversation_urn, sender_name, message_text, escalation_reason, sender_urn):
+                            _state["processed_message_ids"].add(msg_id)
+                            _persist_processed_id(msg_id, conversation_urn)
+                            add_log(f"Waiting for human approval: {sender_name} ({escalation_reason}). Cindy did not reply — see the Escalations tab.", "info")
+                        continue
 
                     reply_text = raw_reply.replace('"', "'").replace("\n", " ").replace("\r", "")
 

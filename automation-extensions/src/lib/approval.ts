@@ -1,8 +1,7 @@
-// Decides whether a prospect's message needs a human. The AI is asked to add
+// Decides whether a prospect's message needs a human; Cindy does not reply to
+// those, she only escalates them. The AI is asked to add
 // ##ESCALATE## itself, but it sometimes forgets, so money and contract
 // questions are also checked here. Python has the same rule (cindy_inbox.py).
-
-export const HOLDING_REPLY = "Thank you for your interest! Let me confirm this for you — our team will follow up shortly.";
 
 const TOPICS: Array<[string, RegExp]> = [
   ["Pricing", /\b(pric(e|es|ed|ing)|costs?|how much|quot(e|ation)|fees?|your rates?|rate card)\b/i],
@@ -35,8 +34,7 @@ export function resolveEscalation(rawReply: string, message: string, knowledge: 
   if (!aiHandedOff && !topics.length) return { escalate: false, reply: visible.trim(), reason: "" };
   return {
     escalate: true,
-    // An answer the AI did not hand off could contain a made-up price.
-    reply: aiHandedOff && visible.trim() ? visible.trim() : HOLDING_REPLY,
+    reply: "",
     reason: tagged.join(" ").trim() || (topics.length ? `${topics.join(" / ")} question needs human approval` : "Cindy promised a team follow-up"),
   };
 }
