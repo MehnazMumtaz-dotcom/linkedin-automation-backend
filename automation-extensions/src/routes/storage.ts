@@ -7,8 +7,8 @@ const router = Router();
  * GET /api/storage — where the suite keeps its data (shown by the "i" storage
  * badge in the frontend).
  *
- *  • Browser (localStorage, per device): lightweight UI state — scraper results,
- *    the latest Ceevee report and the Scraper → Ceevee hand-off.
+ *  • Browser (localStorage, per device): lightweight UI state — the latest Ceevee
+ *    report and the Scraper → Ceevee hand-off.
  *  • Database (Supabase / PostgreSQL): everything the background services need —
  *    LinkedIn session, Cindy inbox history, knowledge base, escalations,
  *    follow-ups, Cara personas and settings.
@@ -19,13 +19,14 @@ router.get("/", async (_req: Request, res: Response) => {
     success: true,
     browser: {
       provider: "localStorage",
-      items: ["Scraper results", "Latest Ceevee report", "Scraper → Ceevee hand-off"],
+      items: ["Latest Ceevee report", "Scraper → Ceevee hand-off"],
     },
     database: {
       provider: "supabase",
       ...db,
       items: [
         "LinkedIn session",
+        "Scraper results",
         "Cindy conversations & messages",
         "Knowledge base",
         "Escalations",
