@@ -91,6 +91,31 @@ export async function markFollowUpsReplied(botName: string, targets: Array<strin
 }
 
 /**
+ * A reply opened on LinkedIn is no longer unread, so it is found by time: the
+ * other person spoke last, after the message being followed up. Returns who.
+ */
+export async function markReadRepliesReplied(botName: string, messages: Array<{ conversationUrn: string; senderUrn: string; deliveredAt: number }>): Promise<string[]> {
+  const latest = new Map<string, number>();
+  for (const message of messages) {
+    for (const id of [message.conversationUrn, message.senderUrn]) {
+      if (id) latest.set(id, Math.max(latest.get(id) ?? 0, message.deliveredAt));
+    }
+  }
+  if (!latest.size) return [];
+  const botId = await getBotId(botName);
+  const { data: rows } = await supabase
+    .from("follow_up_records").select("id, user_id, user_name, original_message_sent_at")
+    .eq("bot_id", botId).in("user_id", [...latest.keys()]).in("status", ["active", "paused"]);
+  const replied = (rows ?? []).filter((row: any) => (latest.get(row.user_id) ?? 0) > Date.parse(row.original_message_sent_at));
+  if (!replied.length) return [];
+  const now = new Date().toISOString();
+  await supabase.from("follow_up_records")
+    .update({ status: "replied", reply_received: true, reply_received_at: now, updated_at: now })
+    .in("id", replied.map((row: any) => row.id));
+  return replied.map((row: any) => row.user_name || "prospect");
+}
+
+/**
  * Same rule as the Python engine: start a follow-up chain only when Cindy's
  * reply was an escalation hand-off, or the prospect's message matches an
  * enabled follow-up rule.

@@ -3,7 +3,7 @@ import OpenAI from "openai";
 import { randomUUID, randomBytes } from "crypto";
 import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, getBotSettings, mergeBotSettings, getCronIntervals } from "../lib/supabase";
 import { planReply, type MessagePart } from "../lib/approval";
-import { applyFollowUpSent, dueFollowUps, markFollowUpsReplied, shouldStartFollowUp, startFollowUpChain } from "../lib/followUps";
+import { applyFollowUpSent, dueFollowUps, markFollowUpsReplied, markReadRepliesReplied, shouldStartFollowUp, startFollowUpChain } from "../lib/followUps";
 import { extractJsessionId, parseCookieString, getLinkedInCookies } from "../lib/linkedin";
 import { broadcastCronStatus, broadcastSSE } from "../lib/sseEmitter";
 import { buildStableLinkedInHeaders, getSessionFingerprint } from "../lib/fingerprint";
@@ -800,6 +800,10 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
 
     // A prospect who wrote again has replied: stop their follow-up chain.
     await markFollowUpsReplied("cindy", parsed.unread.flatMap((m) => [m.conversationUrn, m.senderUrn]));
+    // Also when the reply was already opened on LinkedIn.
+    for (const name of await markReadRepliesReplied("cindy", parsed.awaitingReply)) {
+      relayLog(`${name} replied — follow-ups stopped.`, "info");
+    }
 
     const pending: typeof parsed.unread = [];
     for (const message of parsed.unread) {
