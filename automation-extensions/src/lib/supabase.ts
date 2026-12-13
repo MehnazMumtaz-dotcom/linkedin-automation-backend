@@ -338,15 +338,36 @@ export async function findOrCreateEscalation(
     .maybeSingle();
   const convId = conv?.id ?? null;
 
-  // Check for existing pending escalation
+  const notify = () => broadcastSSE("new-escalation", {
+    botId: botName,
+    platform: payload.platform,
+    senderName: payload.senderName,
+    reason: payload.reason,
+    lastMessage: payload.lastMessage,
+  });
+
+  // One open escalation per conversation. A newer question replaces the old
+  // one and notifies again; the same message (a retried send) does not.
   if (convId) {
-    const { data: existing } = await supabase
+    const { data: open } = await supabase
       .from("escalations")
-      .select("id")
+      .select("id, last_message")
       .eq("conversation_id", convId)
-      .eq("status", "pending")
-      .maybeSingle();
-    if (existing) return { id: existing.id, duplicate: true };
+      .in("status", ["pending", "reminded"])
+      .order("created_at", { ascending: false })
+      .limit(1);
+    const existing = open?.[0];
+    if (existing) {
+      if (existing.last_message !== payload.lastMessage) {
+        const { error: updateError } = await supabase
+          .from("escalations")
+          .update({ last_message: payload.lastMessage, reason: payload.reason, status: "pending", created_at: new Date().toISOString() })
+          .eq("id", existing.id);
+        if (updateError) throw new Error(`Failed to update escalation: ${updateError.message}`);
+        notify();
+      }
+      return { id: existing.id, duplicate: true };
+    }
   }
 
   const { data: created, error } = await supabase
@@ -367,14 +388,7 @@ export async function findOrCreateEscalation(
 
   if (error || !created) throw new Error(`Failed to create escalation: ${error?.message}`);
 
-  // FIRE SSE BROADCAST
-  broadcastSSE("new-escalation", {
-    botId: botName,
-    platform: payload.platform,
-    senderName: payload.senderName,
-    reason: payload.reason,
-    lastMessage: payload.lastMessage,
-  });
+  notify();
 
   return { id: created.id, duplicate: false };
 }

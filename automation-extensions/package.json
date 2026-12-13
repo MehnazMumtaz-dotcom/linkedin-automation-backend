@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test dist/lib/fingerprint.test.js dist/lib/cindyInbox.test.js dist/lib/sessionWatcher.test.js dist/lib/sessionState.test.js dist/lib/supabase.test.js dist/lib/followUps.test.js dist/lib/linkedinUrls.test.js dist/lib/accountScope.test.js dist/routes/cindy.test.js dist/routes/ceevee-history.test.js"
+    "test": "npm run build && node --test dist/lib/approval.test.js dist/lib/fingerprint.test.js dist/lib/cindyInbox.test.js dist/lib/sessionWatcher.test.js dist/lib/sessionState.test.js dist/lib/supabase.test.js dist/lib/followUps.test.js dist/lib/linkedinUrls.test.js dist/lib/accountScope.test.js dist/routes/cindy.test.js dist/routes/ceevee-history.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.104.1",

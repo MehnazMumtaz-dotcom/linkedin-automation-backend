@@ -2,6 +2,7 @@ import { Router, Request as ExRequest, Response as ExResponse } from "express";
 import OpenAI from "openai";
 import { randomUUID, randomBytes } from "crypto";
 import { supabase, getBotId, getKnowledgeBase, findOrCreateEscalation, getOrCreateConversation, appendMessage, markMessageProcessed, isMessageProcessed, getBotSettings, mergeBotSettings, getCronIntervals } from "../lib/supabase";
+import { resolveEscalation } from "../lib/approval";
 import { applyFollowUpSent, dueFollowUps, markFollowUpsReplied, shouldStartFollowUp, startFollowUpChain } from "../lib/followUps";
 import { extractJsessionId, parseCookieString, getLinkedInCookies } from "../lib/linkedin";
 import { broadcastCronStatus, broadcastSSE } from "../lib/sseEmitter";
@@ -354,28 +355,26 @@ function inboxPaginationAvailability(collection: Record<string, unknown>): { ava
   return { available: false, mechanism: "none" };
 }
 
-async function getKnowledgeContext(): Promise<string> {
+async function getKnowledgeContext(entries?: any[]): Promise<string> {
   try {
-    const entries = await getKnowledgeBase("cindy");
+    entries = entries ?? await getKnowledgeBase("cindy");
     if (!entries.length) return "";
     return "\n\nCOMPANY KNOWLEDGE BASE:\n" + entries.map((e: any) => `[${e.type.toUpperCase()}] ${e.title}:\n${e.content}`).join("\n\n");
   } catch { return ""; }
 }
 
 async function createEscalation(params: { conversationId: string; senderName: string; lastMessage: string; reason: string }): Promise<void> {
-  try {
-    // The reply is generated before it is sent (and before /relay/sent stores
-    // the conversation), so make sure the conversation row exists first —
-    // otherwise the escalation was saved with conversation_id = null and the
-    // Escalations tab could not link it to the chat.
-    await getOrCreateConversation("cindy", params.conversationId, "", params.senderName || "Unknown");
-    await findOrCreateEscalation("cindy", params.conversationId, {
-      platform: "LinkedIn",
-      senderName: params.senderName,
-      lastMessage: params.lastMessage,
-      reason: params.reason,
-    });
-  } catch (err) { console.error("[cindy-escalation]", err); }
+  // The reply is generated before it is sent (and before /relay/sent stores
+  // the conversation), so make sure the conversation row exists first —
+  // otherwise the escalation was saved with conversation_id = null and the
+  // Escalations tab could not link it to the chat.
+  await getOrCreateConversation("cindy", params.conversationId, "", params.senderName || "Unknown");
+  await findOrCreateEscalation("cindy", params.conversationId, {
+    platform: "LinkedIn",
+    senderName: params.senderName,
+    lastMessage: params.lastMessage,
+    reason: params.reason,
+  });
 }
 
 type SendLinkedInMessageResult = { sent: boolean; authenticationFailure: boolean };
@@ -411,7 +410,8 @@ async function sendLinkedInMessage(
 async function generateRelayReply(conversationUrn: string, messageText: string, senderName: string): Promise<string> {
   const openaiKey = process.env.OPENAI_API_KEY;
   if (!openaiKey) throw new Error("OPENAI_API_KEY not configured.");
-  const knowledgeCtx = await getKnowledgeContext();
+  const knowledge = await getKnowledgeBase("cindy");
+  const knowledgeCtx = await getKnowledgeContext(knowledge);
   const systemPrompt =
     "You are Cindy, a professional LinkedIn assistant for Ammar Sharif at SparkoSol. Reply briefly, warmly and professionally. Keep replies under 3 sentences. No emojis.\n\n"
     + knowledgeCtx
@@ -427,12 +427,9 @@ async function generateRelayReply(conversationUrn: string, messageText: string, 
     body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 150, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: `Reply to this LinkedIn message from ${senderName}: ${messageText}` }] }),
   });
   const data = await response.json() as any;
-  let reply = (data.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
-  if (reply.includes("##ESCALATE##")) {
-    const [visible, reason] = reply.split("##ESCALATE##");
-    reply = visible.trim();
-    await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason: (reason || "Out-of-context query").trim() });
-  }
+  const rawReply = (data.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
+  const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
+  if (escalate) await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
   return reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 }
 
@@ -649,7 +646,8 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
     const openaiKey = process.env.OPENAI_API_KEY;
     if (!openaiKey) { res.status(500).json({ error: "OPENAI_API_KEY not configured." }); return; }
 
-    const knowledgeCtx = await getKnowledgeContext();
+    const knowledge = await getKnowledgeBase("cindy");
+    const knowledgeCtx = await getKnowledgeContext(knowledge);
     const systemPrompt =
       "You are Cindy, a professional LinkedIn assistant for Ammar Sharif at SparkoSol. Reply briefly, warmly and professionally. Keep replies under 3 sentences. No emojis.\n\n"
       + knowledgeCtx
@@ -666,16 +664,12 @@ router.post("/inbox", async (req: ExRequest, res: ExResponse): Promise<void> => 
       body: JSON.stringify({ model: "gpt-4o-mini", max_tokens: 150, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: `Reply to this LinkedIn message from ${senderName}: ${messageText}` }] }),
     });
     const aiData = await aiRes.json() as any;
-    let rawReply = (aiData.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
+    const rawReply = (aiData.choices?.[0]?.message?.content?.trim() as string) || "Thank you for reaching out!";
 
-    const needsEscalation = rawReply.includes("##ESCALATE##");
-    if (needsEscalation) {
-      const parts = rawReply.split("##ESCALATE##");
-      rawReply = parts[0].trim();
-      await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason: (parts[1] || "Out-of-context query").trim() });
-    }
+    const { escalate, reply, reason } = resolveEscalation(rawReply, messageText, knowledge);
+    if (escalate) await createEscalation({ conversationId: conversationUrn, senderName: senderName || "LinkedIn User", lastMessage: messageText, reason });
 
-    const replyText = rawReply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
+    const replyText = reply.replace(/"/g, "'").replace(/\n/g, " ").replace(/\r/g, "");
 
     // The default flow only generates text here. The extension relays the actual
     // browser-tab send and then calls /relay/sent to persist the result.
@@ -797,7 +791,12 @@ router.post("/relay/inbox", requireApiKey, async (req: ExRequest, res: ExRespons
     const batch = pending.slice(0, MAX_REPLIES_PER_RUN);
     const toSend: Array<{ conversationUrn: string; messageId: string; messageText: string; senderName: string; senderUrn: string; replyText: string }> = [];
     for (const message of batch) {
-      toSend.push({ ...message, replyText: await generateRelayReply(message.conversationUrn, message.messageText, message.senderName) });
+      // Skipped messages stay unprocessed, so the next run tries them again.
+      try {
+        toSend.push({ ...message, replyText: await generateRelayReply(message.conversationUrn, message.messageText, message.senderName) });
+      } catch (err) {
+        relayLog(`Could not prepare a reply for ${message.senderName}: ${err instanceof Error ? err.message : "unknown error"}`, "error");
+      }
     }
 
     // Due follow-ups, except for people who are being answered in this run.

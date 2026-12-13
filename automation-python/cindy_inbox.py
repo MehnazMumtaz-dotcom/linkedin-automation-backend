@@ -576,6 +576,45 @@ def _get_knowledge_context() -> str:
         return ""
 
 
+# ─── Human approval ───────────────────────────────────────────────────────────
+# Same rule as the Node backend (src/lib/approval.ts): the AI sometimes forgets
+# ##ESCALATE##, so money and contract questions are also checked here.
+HOLDING_REPLY = "Thank you for your interest! Let me confirm this for you — our team will follow up shortly."
+
+_APPROVAL_TOPICS = [
+    (name, re.compile(pattern, re.I)) for name, pattern in (
+        ("Pricing", r"\b(pric(e|es|ed|ing)|costs?|how much|quot(e|ation)|fees?|your rates?|rate card)\b"),
+        ("Discount", r"\b(discounts?|coupons?|promo codes?)\b"),
+        ("Contract", r"\b(contracts?|agreements?)\b"),
+        ("Payment", r"\b(payments?|billing|invoices?|refunds?|subscriptions?)\b"),
+    )
+]
+_APPROVAL_INSTRUCTION = re.compile(r"human approval|human review|escalat|send (a )?notification", re.I)
+_HANDOFF_PHRASE = re.compile(r"\blet me confirm\b|\bour team will (follow up|reach out|get back)\b", re.I)
+
+
+def _resolve_escalation(raw_reply: str, message: str, knowledge_ctx: str) -> tuple:
+    """Return (reply_text, needs_escalation, escalation_reason)."""
+    visible, tag, tag_reason = raw_reply.partition("##ESCALATE##")
+    visible = visible.strip()
+    entries = re.split(r"\n\n(?=\[)", knowledge_ctx.split("COMPANY KNOWLEDGE BASE:\n", 1)[-1]) if knowledge_ctx else []
+    topics = []
+    for name, pattern in _APPROVAL_TOPICS:
+        if not pattern.search(message):
+            continue
+        covering = [e for e in entries if pattern.search(e)]
+        if not covering or any(_APPROVAL_INSTRUCTION.search(e) for e in covering):
+            topics.append(name)
+
+    handed_off = bool(tag) or bool(_HANDOFF_PHRASE.search(visible))
+    if not handed_off and not topics:
+        return visible, False, ""
+    reason = tag_reason.strip() or (
+        f"{' / '.join(topics)} question needs human approval" if topics else "Cindy promised a team follow-up"
+    )
+    return (visible if handed_off and visible else HOLDING_REPLY), True, reason
+
+
 # ─── AI reply generation ──────────────────────────────────────────────────────
 
 def _generate_ai_reply(
@@ -631,19 +670,11 @@ def _generate_ai_reply(
 
     print(f"[cindy][ai] Raw reply ({len(raw_reply)} chars): {raw_reply[:80]}...", file=sys.stderr, flush=True)
 
-    has_tag = "##ESCALATE##" in raw_reply
-    has_phrase = "let me confirm this for you" in raw_reply.lower()
-
-    if has_tag or has_phrase:
-        escalation_reason = "Out-of-context query"
-        if has_tag:
-            parts = raw_reply.split("##ESCALATE##")
-            raw_reply = parts[0].strip()
-            escalation_reason = (parts[1] or "").strip()
-        print(f"[cindy][ai] Escalation triggered: {escalation_reason}", file=sys.stderr, flush=True)
-        return raw_reply, True, escalation_reason
-
-    return raw_reply, False, ""
+    latest = next((m.get("content") or "" for m in reversed(chat_history) if m.get("role") == "user"), "")
+    reply, needs_escalation, reason = _resolve_escalation(raw_reply, latest, knowledge_ctx)
+    if needs_escalation:
+        print(f"[cindy][ai] Escalation triggered: {reason}", file=sys.stderr, flush=True)
+    return reply, needs_escalation, reason
 
 
 # ─── Node.js SSE bridge ────────────────────────────────────────────────────────
@@ -694,10 +725,15 @@ def _create_escalation(conversation_id: str, sender_name: str, last_message: str
 
         # ── Skip if pending escalation already exists for this conversation ──
         if conv_uuid:
-            existing = sb.from_("escalations").select("id").eq("status", "pending").eq("conversation_id", conv_uuid).limit(1).execute()
+            existing = sb.from_("escalations").select("id, last_message").in_("status", ["pending", "reminded"]) \
+                .eq("conversation_id", conv_uuid).order("created_at", desc=True).limit(1).execute()
             if existing.data:
-                print(f"[cindy][escalation] Already pending — re-notifying UI for {sender_name}", file=sys.stderr, flush=True)
-                _notify_node("escalation", "cindy", "LinkedIn", {"senderName": sender_name, "reason": reason})
+                if existing.data[0].get("last_message") != last_message:
+                    sb.from_("escalations").update(
+                        {"last_message": last_message, "reason": reason, "status": "pending", "created_at": now_iso}
+                    ).eq("id", existing.data[0]["id"]).execute()
+                    print(f"[cindy][escalation] Updated open escalation for {sender_name}", file=sys.stderr, flush=True)
+                    _notify_node("escalation", "cindy", "LinkedIn", {"senderName": sender_name, "reason": reason})
                 return
 
         sb.from_("escalations").insert({
