@@ -413,7 +413,7 @@ async function sendLinkedInMessage(
 }
 
 /** Decides what to answer and what to hand over, using the AI for ordinary messages. */
-async function planCindyReply(parts: MessagePart[], senderName: string) {
+export async function planCindyReply(parts: MessagePart[], senderName: string) {
   const openaiKey = process.env.OPENAI_API_KEY;
   if (!openaiKey) throw new Error("OPENAI_API_KEY not configured.");
   const knowledge = await getKnowledgeBase("cindy");
@@ -423,10 +423,11 @@ async function planCindyReply(parts: MessagePart[], senderName: string) {
     + knowledgeCtx
     + "\n\n--- ESCALATION RULES (READ CAREFULLY) ---\n"
     + "RULE 1 — SOCIAL CHAT: For greetings, small talk, pleasantries, or clearly personal/casual questions — respond naturally WITHOUT ##ESCALATE##.\n\n"
+    + "RULE 1B — GENERAL INTEREST: If they say they are still interested, ask to know more or for more details, ask what the service does or how to get started, answer from the Knowledge Base (what the platform does, and that they start by connecting their LinkedIn account) and ask what they would like to know. Do NOT use ##ESCALATE## and do not promise that the team will follow up.\n\n"
     + "RULE 2 — KB SAYS ESCALATE: If a Knowledge Base entry for the topic says anything like 'Send Notification for Human Approval', 'notify', 'escalate', 'human review', or 'get back to you' — you MUST include ##ESCALATE## at the end: \"<your warm reply> ##ESCALATE## <short reason>\"\n\n"
-    + "RULE 3 — UNKNOWN BUSINESS QUESTION: For business questions (pricing, discounts, services, technical details) NOT in the Knowledge Base — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
+    + "RULE 3 — SPECIFIC UNKNOWN REQUEST: Only when they ask for a specific fact, commitment or action that the Knowledge Base does not contain (a meeting or demo, a guarantee, a custom feature, a deadline) — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
     + "RULE 4 — KNOWN, NO ESCALATION: For business questions the Knowledge Base answers completely (no escalation instruction) — answer using KB content, no ##ESCALATE## needed.\n\n"
-    + "IMPORTANT: ##ESCALATE## is stripped before sending — the prospect never sees it. When in doubt, escalate.";
+    + "IMPORTANT: ##ESCALATE## is stripped before sending — the prospect never sees it. Escalate only when rule 2 or rule 3 clearly applies.";
 
   const plan = await planReply(parts, knowledge, async (text) => {
     const response = await fetch("https://api.openai.com/v1/chat/completions", {

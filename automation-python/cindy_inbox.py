@@ -628,13 +628,12 @@ def _generate_ai_reply(
         + "\n\n--- ESCALATION RULES (READ CAREFULLY) ---\n"
         "RULE 1 — SOCIAL CHAT: For greetings, small talk, pleasantries, or clearly personal/casual questions "
         "(e.g. 'how are you', weather, compliments) — respond naturally WITHOUT ##ESCALATE##.\n\n"
+        "RULE 1B — GENERAL INTEREST: If they say they are still interested, ask to know more or for more details, ask what the service does or how to get started, answer from the Knowledge Base (what the platform does, and that they start by connecting their LinkedIn account) and ask what they would like to know. Do NOT use ##ESCALATE## and do not promise that the team will follow up.\n\n"
         "RULE 2 — KB SAYS ESCALATE: If a Knowledge Base entry for the topic says anything like "
         "'Send Notification for Human Approval', 'notify', 'escalate', 'human review', or 'get back to you' — "
         "you MUST include ##ESCALATE## at the end of your reply: "
         "\"<your warm reply here> ##ESCALATE## <short reason>\"\n\n"
-        "RULE 3 — UNKNOWN BUSINESS QUESTION: For business questions (pricing, discounts, services, technical "
-        "details, availability) that are NOT mentioned anywhere in the Knowledge Base at all — reply: "
-        "\"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
+        "RULE 3 — SPECIFIC UNKNOWN REQUEST: Only when they ask for a specific fact, commitment or action that the Knowledge Base does not contain (a meeting or demo, a guarantee, a custom feature, a deadline) — reply: \"Let me confirm this for you — our team will follow up shortly. ##ESCALATE## <short reason>\"\n\n"
         "RULE 4 — KNOWN, NO ESCALATION: For business questions that the Knowledge Base answers completely "
         "(with no instruction to escalate) — answer using KB content, no ##ESCALATE## needed.\n\n"
         "EXAMPLES:\n"
@@ -645,7 +644,7 @@ def _generate_ai_reply(
         "Prospect: \"Hey there!\" (Social)\n"
         "Reply: \"Hi! How can I help you today?\"\n\n"
         "IMPORTANT: ##ESCALATE## is stripped from the message before sending — the prospect never sees it. "
-        "Always err on the side of escalating when a human should be notified."
+        "Escalate only when rule 2 or rule 3 clearly applies."
     )
 
     messages = [{"role": "system", "content": system_prompt}] + chat_history
