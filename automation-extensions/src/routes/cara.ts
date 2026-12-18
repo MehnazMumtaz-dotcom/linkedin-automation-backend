@@ -31,13 +31,19 @@ function toSession(row: any) {
 }
 
 
-async function listSessions(personaId?: string, sessionId?: string) {
+/** Script Lab runs share the sessions table; their topic starts with this. */
+export const LAB_PREFIX = "lab_";
+
+async function listSessions(personaId?: string, sessionId?: string, kind: "chat" | "lab" = "chat") {
   // Only the connected LinkedIn account's simulations.
   const scope = await listScope();
   if (scope.mode !== "account") return [];
   let q = supabase.from("cara_simulation_sessions").select("*").eq("account_urn", scope.urn).order("last_activity", { ascending: false }).limit(20);
   if (personaId) q = (q as any).eq("persona_id", personaId);
   if (sessionId) q = (q as any).eq("conversation_topic", sessionId);
+  q = kind === "lab"
+    ? (q as any).like("conversation_topic", `${LAB_PREFIX}%`)
+    : (q as any).not("conversation_topic", "like", `${LAB_PREFIX}%`);
   const { data } = await q;
   return (data ?? []).map(toSession).filter((s) => s.messages.length > 0);
 }
@@ -403,6 +409,44 @@ Rules:
   return analysis;
 }
 
+/** Saves one Script Lab analysis for the connected account. False if it could not be saved. */
+export async function saveLabRun(personaId: unknown, script: string, result: any): Promise<boolean> {
+  try {
+    if (typeof personaId !== "string" || !personaId) return false;
+    const scope = await listScope();
+    if (scope.mode !== "account") return false;
+    const { data: persona } = await supabase.from("cara_personas").select("id").eq("id", personaId).eq("account_urn", scope.urn).maybeSingle();
+    if (!persona) return false;
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("cara_simulation_sessions").insert({
+      ...(await ownerFields(scope.urn)),
+      persona_id: personaId,
+      conversation_topic: `${LAB_PREFIX}${Date.now()}`,
+      simulated_responses: [
+        { role: "user", content: script, timestamp: now },
+        { role: "persona", content: String(result?.response ?? ""), analysis: result?.analysis ?? "", suggestedScript: result?.suggestedScript ?? "", timestamp: now },
+      ],
+      last_activity: now,
+    });
+    if (error) console.warn("[cara] could not save Script Lab run:", error.message);
+    return !error;
+  } catch (err) {
+    console.warn("[cara] could not save Script Lab run:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+// GET /api/cara/generate?personaId=… — saved Script Lab runs
+router.get("/generate", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const runs = await listSessions(req.query.personaId as string | undefined, undefined, "lab");
+    res.json({ success: true, runs });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    if (!res.headersSent && !res.destroyed) res.status(500).json({ error: msg });
+  }
+});
+
 // POST /api/cara/generate — AI only, does not touch LinkedIn
 router.post("/generate", async (req: Request, res: Response): Promise<void> => {
   try {
@@ -439,7 +483,8 @@ router.post("/generate", async (req: Request, res: Response): Promise<void> => {
     });
 
     const data = JSON.parse(completion.choices[0]?.message?.content || "{}");
-    res.json({ success: true, mode: resolvedMode, ...data });
+    const saved = resolvedMode === "manual" ? await saveLabRun(req.body.personaId, salesScript, data) : false;
+    res.json({ success: true, mode: resolvedMode, saved, ...data });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Unknown error";
     if (!res.headersSent && !res.destroyed) res.status(500).json({ error: msg });
